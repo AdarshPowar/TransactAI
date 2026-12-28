@@ -1,5 +1,7 @@
 accelerate==0.31.0
+cryptography==51.0.1
 anyio==4.14.0
+argon2-cffi==25.1.0
 certifi==2026.6.17
 charset-normalizer==3.4.7
 click==8.4.1
@@ -40,7 +42,10 @@ pandas==2.2.3
 Pillow==11.3.0
 psutil==7.0.0
 psycopg2==2.9.10
+# Keep datasets compatible with the NumPy 1.x ABI used by PyTorch 2.3.
+pyarrow==20.0.0
 pydantic==1.10.22
+PyJWT==2.10.1
 pyparsing==3.2.3
 python-dateutil==2.9.0.post0
 python-dotenv==1.1.1
@@ -65,7 +70,6 @@ threadpoolctl==3.6.0
 tokenizers==0.19.1
 torch==2.3.1
 tqdm==4.68.3
-torch==2.3.1
 torchvision==0.18.1
 transformers==4.41.2
 typing_extensions==4.8.0

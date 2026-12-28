@@ -1,0 +1,6 @@
+# Copy to android/key.properties. Use forward slashes on Windows.
+# Absolute path or relative to the android/ directory. Keep keys outside the repo.
+storeFile=
+storePassword=
+keyAlias=
+keyPassword=

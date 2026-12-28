@@ -1,37 +1,35 @@
 # api/insights.py
 from fastapi import APIRouter, Depends, HTTPException, Query
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any
 from sqlalchemy.orm import Session
-from sqlalchemy import func, desc
+from collections import defaultdict
 from datetime import datetime, date, timedelta
 
-from api.db import get_db, engine
-from api.models import Transaction
+from api.db import get_db
+from api.ledger import WITHHELD, entry_type, summarize, owned_transactions, totals_for
+from api.dependencies import get_current_user
 
 router = APIRouter()
-
-# Helper to ensure Transaction table exists (no-op if already created elsewhere)
-##with engine.connect() as conn:
-    # Do nothing here - assume Base.metadata.create_all was already called
-    ##pass
-
 
 @router.get("/monthly")
 def monthly_insights(
     year: Optional[int] = None,
     month: Optional[int] = None,
     db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
 ) -> Dict[str, Any]:
     """
-    Returns category-wise totals and daily breakdown for the requested month.
-    Defaults to current year/month if not provided.
+    Returns category-wise totals and daily breakdown for the requested month,
+    scoped to the current authenticated user. Defaults to current year/month if not provided.
     """
     if year is None or month is None:
         today = date.today()
-        year = year or today.year
-        month = month or today.month
+        year = today.year if year is None else year
+        month = today.month if month is None else month
 
     try:
+        if year > 9998:
+            raise ValueError
         start = date(year, month, 1)
     except Exception as e:
         raise HTTPException(status_code=400, detail="Invalid year/month")
@@ -42,50 +40,11 @@ def monthly_insights(
     else:
         next_month = date(year, month + 1, 1)
 
-    # Total spent in month
-    total_spent = (
-        db.query(func.coalesce(func.sum(Transaction.amount), 0))
-        .filter(Transaction.txn_time >= start, Transaction.txn_time < next_month)
-        .scalar()
-    )
-
-    # Count transactions
-    total_tx = (
-        db.query(func.count(Transaction.id))
-        .filter(Transaction.txn_time >= start, Transaction.txn_time < next_month)
-        .scalar()
-    )
-
-    # Category-wise aggregation
-    cat_rows = (
-        db.query(Transaction.predicted_category, func.coalesce(func.sum(Transaction.amount), 0))
-        .filter(Transaction.txn_time >= start, Transaction.txn_time < next_month)
-        .group_by(Transaction.predicted_category)
-        .all()
-    )
-    category_summary = {row[0] or "Unknown": float(row[1]) for row in cat_rows}
-
-    # Daily breakdown
-    day_rows = (
-        db.query(
-            func.date(Transaction.txn_time).label("day"),
-            func.coalesce(func.sum(Transaction.amount), 0).label("total")
-        )
-        .filter(Transaction.txn_time >= start, Transaction.txn_time < next_month)
-        .group_by(func.date(Transaction.txn_time))
-        .order_by(func.date(Transaction.txn_time))
-        .all()
-    )
-    daily = [{ "date": str(r.day), "total": float(r.total) } for r in day_rows]
-
-    return {
-        "year": year,
-        "month": month,
-        "total_spent": float(total_spent),
-        "total_transactions": int(total_tx),
-        "category_summary": category_summary,
-        "daily_breakdown": daily
-    }
+    totals = summarize(db, current_user.id, start, next_month, daily=True)
+    expenses = totals["category_summary"]
+    totals["highest_spending_category"] = max(expenses, key=expenses.get, default=None)
+    totals["daily_breakdown"] = totals.pop("daily")
+    return {"year": year, "month": month, **totals}
 
 
 @router.get("/weekly")
@@ -93,9 +52,10 @@ def weekly_insights(
     days: int = Query(7, ge=1, le=30),
     end_date: Optional[date] = None,
     db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
 ) -> Dict[str, Any]:
     """
-    Returns last `days` daily totals and category splits.
+    Returns last `days` daily totals and category splits for the current user.
     Default days=7 (last 7 days).
     """
     if end_date is None:
@@ -105,41 +65,8 @@ def weekly_insights(
 
     start = end - timedelta(days=days-1)  # inclusive
 
-    total_spent = (
-        db.query(func.coalesce(func.sum(Transaction.amount), 0))
-        .filter(Transaction.txn_time >= start, Transaction.txn_time <= end + timedelta(days=1))
-        .scalar()
-    )
-
-    # Daily totals
-    day_rows = (
-        db.query(
-            func.date(Transaction.txn_time).label("day"),
-            func.coalesce(func.sum(Transaction.amount), 0).label("total")
-        )
-        .filter(Transaction.txn_time >= start, Transaction.txn_time <= end + timedelta(days=1))
-        .group_by(func.date(Transaction.txn_time))
-        .order_by(func.date(Transaction.txn_time))
-        .all()
-    )
-    daily = [{ "date": str(r.day), "total": float(r.total) } for r in day_rows]
-
-    # Category split across window
-    cat_rows = (
-        db.query(Transaction.predicted_category, func.coalesce(func.sum(Transaction.amount), 0))
-        .filter(Transaction.txn_time >= start, Transaction.txn_time <= end + timedelta(days=1))
-        .group_by(Transaction.predicted_category)
-        .all()
-    )
-    category_summary = {row[0] or "Unknown": float(row[1]) for row in cat_rows}
-
-    return {
-        "start_date": str(start),
-        "end_date": str(end),
-        "total_spent": float(total_spent),
-        "daily": daily,
-        "category_summary": category_summary
-    }
+    totals = summarize(db, current_user.id, start, end + timedelta(days=1), daily=True)
+    return {"start_date": str(start), "end_date": str(end), **totals}
 
 
 @router.get("/daily")
@@ -147,9 +74,10 @@ def daily_insights(
     on_date: Optional[date] = None,
     db: Session = Depends(get_db),
     limit: int = 100,
+    current_user=Depends(get_current_user),
 ) -> Dict[str, Any]:
     """
-    Returns transactions & totals for a specific date (defaults to today).
+    Returns transactions & totals for a specific date (defaults to today) for the current user.
     """
     if on_date is None:
         on_date = date.today()
@@ -157,24 +85,16 @@ def daily_insights(
     start = datetime.combine(on_date, datetime.min.time())
     end = start + timedelta(days=1)
 
-    total_spent = (
-        db.query(func.coalesce(func.sum(Transaction.amount), 0))
-        .filter(Transaction.txn_time >= start, Transaction.txn_time < end)
-        .scalar()
-    )
-
-    transactions = (
-        db.query(Transaction)
-        .filter(Transaction.txn_time >= start, Transaction.txn_time < end)
-        .order_by(desc(Transaction.txn_time))
-        .limit(limit)
-        .all()
-    )
+    transactions = sorted(owned_transactions(db, current_user.id, start, end),
+                          key=lambda t: t.txn_time, reverse=True)
+    totals = totals_for(transactions)
+    transactions = transactions[:limit]
 
     results = [
         {
             "id": str(t.id),
-            "raw_text": t.raw_text,
+            "raw_text": WITHHELD,
+            "transaction_type": entry_type(t),
             "amount": float(t.amount) if t.amount else None,
             "category": t.predicted_category,
             "receiver": t.receiver_name,
@@ -186,7 +106,7 @@ def daily_insights(
 
     return {
         "date": str(on_date),
-        "total_spent": float(total_spent),
+        **totals,
         "transactions_count": len(results),
         "transactions": results
     }
@@ -197,9 +117,10 @@ def trends_insights(
     months: int = Query(6, ge=1, le=36),
     end_month: Optional[str] = None,  # "2025-11"
     db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
 ) -> Dict[str, Any]:
     """
-    Returns month-wise totals for the last `months` months.
+    Returns month-wise totals for the last `months` months for the current user.
     end_month format: "YYYY-MM" (defaults to current month)
     """
     if end_month:
@@ -225,19 +146,19 @@ def trends_insights(
     months_list = list(reversed(months_list))
 
     results = []
+    income = []
+    net = []
+    monthly = defaultdict(list)
+    for txn in owned_transactions(db, current_user.id):
+        if txn.txn_time:
+            month = txn.txn_time.date().replace(day=1)
+            if months_list[0] <= month <= months_list[-1]:
+                monthly[month].append(txn)
     for m in months_list:
-        # month start and next month start
-        start = m
-        if m.month == 12:
-            next_m = date(m.year + 1, 1, 1)
-        else:
-            next_m = date(m.year, m.month + 1, 1)
+        totals = totals_for(monthly[m])
+        label = f"{m.year}-{m.month:02d}"
+        results.append({"month": label, "total": totals["total_spent"]})
+        income.append({"month": label, "total": totals["total_income"]})
+        net.append({"month": label, "total": totals["net_cash_flow"]})
 
-        total = (
-            db.query(func.coalesce(func.sum(Transaction.amount), 0))
-            .filter(Transaction.txn_time >= start, Transaction.txn_time < next_m)
-            .scalar()
-        )
-        results.append({"month": f"{m.year}-{m.month:02d}", "total": float(total)})
-
-    return {"months": results}
+    return {"months": results, "income_months": income, "net_months": net}

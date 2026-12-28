@@ -1,0 +1,61 @@
+# Use with docker-compose.yml on a new host. The VPC link is the only ingress.
+name: transactai-aws
+
+x-log: &log
+  driver: local
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  postgres:
+    image: postgres:14.25@sha256:c0e9c0e9bac7e4c1834b698217a03ee5c708de30d313c84a506972de0e24b059
+    networks: [database]
+    logging: *log
+    stop_grace_period: 60s
+    command: ["postgres", "-c", "log_min_error_statement=panic", "-c", "log_parameter_max_length_on_error=0"]
+  migrate:
+    build: !reset null
+    networks: [database]
+    logging: *log
+  backend:
+    build: !reset null
+    ports: !reset []
+    networks: [database, api]
+    logging: *log
+    stop_grace_period: 30s
+  pgadmin:
+    ports: !reset []
+    networks: [database]
+  gateway:
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+    ports:
+      - "${TRANSACTAI_PRIVATE_IP:?Require the VPC address}:8080:8080"
+    read_only: true
+    tmpfs:
+      - /config:rw,nosuid,nodev,size=8m
+      - /data:rw,nosuid,nodev,size=8m
+      - /tmp:rw,nosuid,nodev,size=8m
+    volumes:
+      - ./deploy/aws/Caddyfile:/etc/caddy/Caddyfile:ro
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks: [ingress, api]
+    logging: *log
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/ready"]
+      interval: 15s
+      timeout: 6s
+      retries: 4
+      start_period: 15s
+
+networks:
+  ingress:
+  api:
+    internal: true
+  database:
+    internal: true

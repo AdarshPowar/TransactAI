@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import '../models/transaction.dart';
 import '../theme/constants.dart';
+import '../services/sms_consent.dart';
+import 'privacy_controls.dart';
 
 class SmsFeedScreen extends StatefulWidget {
   final List<SmsAlert> smsAlerts;
@@ -27,8 +29,6 @@ class _SmsFeedScreenState extends State<SmsFeedScreen> {
     setState(() {
       _isScanning = true;
     });
-    // Premium feedback simulation scan delay
-    await Future.delayed(const Duration(milliseconds: 1200));
     await widget.onFetchSms();
     if (mounted) {
       setState(() {
@@ -39,6 +39,23 @@ class _SmsFeedScreenState extends State<SmsFeedScreen> {
 
   @override
   Widget build(BuildContext context) {
+    return ValueListenableBuilder<bool>(
+      valueListenable: SmsConsent.enabled,
+      builder: (context, enabled, _) => enabled ? _feed(context) : ListView(
+        padding: const EdgeInsets.all(20),
+        children: [
+          Text('SMS Feed', style: Theme.of(context).textTheme.headlineMedium),
+          const SizedBox(height: 20),
+          const Text('Automatically track new bank alerts or use Classify to add a transaction yourself.'),
+          const SizedBox(height: 12),
+          const SmsControls(),
+          const PrivacyLink(),
+        ],
+      ),
+    );
+  }
+
+  Widget _feed(BuildContext context) {
     final theme = Theme.of(context);
     
     // Filter alerts
@@ -115,6 +132,7 @@ class _SmsFeedScreenState extends State<SmsFeedScreen> {
           ),
           const SizedBox(height: 20),
 
+          const SmsControls(),
           // Filters row
           Row(
             children: ['All', 'Pending', 'Classified'].map((filter) {

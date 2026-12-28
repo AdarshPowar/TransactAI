@@ -1,0 +1,22 @@
+{
+	admin off
+	skip_install_trust
+	auto_https disable_redirects
+}
+
+https://{$TRANSACTAI_HOST:localhost} {
+	header {
+		-Server
+		Cache-Control "no-store"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+	}
+	request_body {
+		max_size 1MB
+	}
+	@docs path /docs /docs/* /redoc /openapi.json
+	respond @docs 404
+	reverse_proxy backend:8000 {
+		header_down Location ^http:// https://
+	}
+}

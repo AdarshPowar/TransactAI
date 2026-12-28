@@ -1,6 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:firebase_core/firebase_core.dart';
-import 'firebase_options.dart';
 import 'theme/constants.dart';
 import 'screens/dashboard_screen.dart';
 import 'screens/insights_screen.dart';
@@ -10,23 +8,22 @@ import 'screens/login_screen.dart';
 import 'screens/signup_screen.dart';
 import 'dart:async';
 import 'screens/sms_feed_screen.dart';
-import 'services/sms_service.dart';
-import 'services/api_service.dart';
-import 'services/auth_service.dart';
+import 'services/sms_sync.dart';
+import 'services/sms_consent.dart';
+import 'services/app_api.dart';
 import 'models/transaction.dart';
 // ignore: unused_import
 import 'screens/profile_screen.dart';
 import 'services/notification_service.dart';
 
-import 'package:firebase_auth/firebase_auth.dart';
 import 'services/pin_service.dart';
 import 'screens/pin_screen.dart';
 
+@pragma('vm:entry-point')
+Future<void> smsWorkerMain() => SmsSync.worker();
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await Firebase.initializeApp(
-    options: DefaultFirebaseOptions.currentPlatform,
-  );
   await NotificationService.instance.initialize();
   runApp(const TransactAIApp());
 }
@@ -49,148 +46,122 @@ class _TransactAIAppState extends State<TransactAIApp> {
   AppStatus _status = AppStatus.checking;
   List<SmsAlert> _smsAlerts = [];
   int _avatarIndex = 0;
+  final _dashboardKey = GlobalKey<DashboardScreenState>();
+  final _navigation = GlobalKey<NavigatorState>();
 
   @override
   void initState() {
     super.initState();
-    _checkAuthState();
+    SmsConsent.enabled.addListener(_consentChanged);
+    api.onSessionExpired = () {
+      unawaited(SmsConsent.revoke());
+      unawaited(PinService.clearAccount());
+      unawaited(NotificationService.instance.clearSession());
+      _showLogin();
+    };
+    unawaited(SmsSync.attach(_backgroundScan).then((_) => _checkAuthState()));
   }
 
-  Future<void> _checkAuthState() async {
-    User? user;
-    try {
-      user = await FirebaseAuth.instance
-          .authStateChanges()
-          .first
-          .timeout(const Duration(seconds: 5));
-    } catch (_) {
-      user = FirebaseAuth.instance.currentUser;
-    }
+  @override
+  void dispose() {
+    SmsConsent.enabled.removeListener(_consentChanged);
+    SmsSync.detach();
+    api.onSessionExpired = null;
+    super.dispose();
+  }
 
-    debugPrint('🔥 Auth check — user: ${user?.uid ?? "NULL"}');
-
+  void _consentChanged() {
     if (!mounted) return;
-
-    // 1. Check our local SharedPreferences fallback
-    bool isLocallyLoggedIn = await PinService.isLoggedIn();
-
-    // 2. Proceed if Firebase has a user OR our local flag says they are logged in
-    if (user != null || isLocallyLoggedIn) {
-      final hasPin = await PinService.hasPin();
-      debugPrint('🔐 hasPin: $hasPin');
-      if (!mounted) return;
-      if (hasPin) {
-        setState(() => _status = AppStatus.locked);
-      } else {
-        setState(() => _status = AppStatus.authenticated);
-      }
+    if (SmsConsent.enabled.value) {
+      unawaited(_fetchSms());
     } else {
-      setState(() => _status = AppStatus.launch);
+      setState(() => _smsAlerts = []);
     }
   }
 
-  Future<void> _fetchSms() async {
-    try {
-      final fetchedAlerts = await SmsService.fetchIncomingSms();
-      if (!mounted) return;
-
-      // Load already-classified IDs from persistent storage
-      final classifiedIds = await PinService.getClassifiedIds();
-
-      List<SmsAlert> newlyAddedAlerts = [];
-
-      setState(() {
-        for (final alert in fetchedAlerts) {
-          final exists = _smsAlerts.any(
-              (s) => s.id == alert.id || s.body.trim() == alert.body.trim());
-          if (!exists) {
-            // If previously classified, mark it immediately — don't reclassify
-            final alreadyClassified = classifiedIds.contains(alert.id);
-            _smsAlerts.add(alreadyClassified
-                ? alert.copyWith(isClassified: true)
-                : alert);
-            if (!alreadyClassified) newlyAddedAlerts.add(alert);
-          }
-        }
-        _smsAlerts.sort((a, b) => b.timestamp.compareTo(a.timestamp));
-      });
-
-      if (newlyAddedAlerts.isNotEmpty && mounted) {
-        rootScaffoldMessengerKey.currentState?.showSnackBar(SnackBar(
-          content: Text(
-              'Found ${newlyAddedAlerts.length} new banking SMS. Classifying...'),
-          backgroundColor: AppColors.surfaceElevated,
-          duration: const Duration(seconds: 3),
-        ));
-        _processBackgroundClassifications(newlyAddedAlerts);
-      }
-    } catch (e) {
-      debugPrint('Error fetching SMS: $e');
-    }
-  }
-
-  Future<void> _processBackgroundClassifications(
-      List<SmsAlert> newAlerts) async {
-    for (final alert in newAlerts) {
-      if (alert.isClassified) continue;
-
-      try {
-        final result = await ApiService.classify(alert.body);
-
-        // Persist this ID so it won't be reclassified on next app open
-        await PinService.markClassified(alert.id);
-
-        // Show notification
-        final category = result['category'] ?? 'Unknown';
-        final amount = result['amount']?.toString() ?? '0';
-        final merchant =
-            result['receiver_name'] ?? result['receiver'] ?? 'Unknown';
-        await NotificationService.instance.showClassificationNotification(
-          category: category,
-          amount: amount,
-          merchant: merchant,
-        );
-
-        if (mounted) {
-          setState(() {
-            final idx =
-                _smsAlerts.indexWhere((s) => s.id == alert.id);
-            if (idx != -1) {
-              _smsAlerts[idx] =
-                  _smsAlerts[idx].copyWith(isClassified: true);
-            }
-          });
-        }
-      } catch (e) {
-        debugPrint('Background auto-classify error for SMS ID ${alert.id}: $e');
-      }
-    }
-  }
-
-  void _handleLogout() async {
-    try {
-      await AuthService.instance.signOut();
-      await PinService.clearPin();
-      await PinService.setLoggedIn(false);
-      await PinService.clearClassifiedIds();
-    } catch (e) {
-      debugPrint('Sign out error: $e');
-    }
+  void _showLogin() {
+    if (!mounted) return;
+    _navigation.currentState?.popUntil((route) => route.isFirst);
+    rootScaffoldMessengerKey.currentState?.clearSnackBars();
     setState(() {
       _status = AppStatus.login;
       _smsAlerts = [];
+      _avatarIndex = 0;
     });
-    if (mounted) {
+  }
+
+  Future<void> _checkAuthState() async {
+    try {
+      final restored = await api.restore();
+      if (!restored) {
+        await SmsConsent.revoke();
+        await NotificationService.instance.clearSession();
+      } else {
+        SmsConsent.enabled.value = await SmsConsent.read() != null;
+      }
+      final locked = restored && await PinService.hasPin();
+      if (mounted) {
+        setState(() => _status = !restored ? AppStatus.launch
+            : locked ? AppStatus.locked : AppStatus.authenticated);
+      }
+    } catch (_) {
+      await NotificationService.instance.clearSession();
+      _showLogin();
+    }
+  }
+
+  Future<void> _openNewSession() async {
+    await SmsConsent.revoke();
+    await NotificationService.instance.clearSession();
+    await PinService.clearPin();
+    await PinService.setBiometricEnabled(false);
+    if (mounted) setState(() => _status = AppStatus.authenticated);
+  }
+
+  Future<void> _fetchSms() async {
+    if (_status != AppStatus.authenticated) return;
+    await SmsSync.sync(background: false, publish: _publishInbox);
+  }
+
+  Future<bool> _backgroundScan() async {
+    if (_status == AppStatus.checking) return true;
+    if (_status != AppStatus.authenticated && _status != AppStatus.locked) return false;
+    return SmsSync.sync(background: true, publish: _publishInbox);
+  }
+
+  void _publishInbox(List<SmsAlert> alerts, bool changed) {
+    if (!mounted || _status != AppStatus.authenticated) return;
+    setState(() => _smsAlerts = alerts);
+    if (changed) _dashboardKey.currentState?.refreshData();
+  }
+
+  void _markSaved(String alertId) {
+    final index = _smsAlerts.indexWhere((s) => s.id == alertId);
+    if (index < 0) return;
+    setState(() => _smsAlerts[index] = _smsAlerts[index].copyWith(isClassified: true));
+    PinService.markClassified(alertId);
+  }
+
+  Future<void> _handleLogout() async {
+    setState(() => _status = AppStatus.checking);
+    try {
+      // Invalidate the API session synchronously and clear the tray even
+      // if the server is unreachable.
+      await Future.wait([api.logout(), SmsConsent.revoke(), PinService.clearAccount(),
+                         NotificationService.instance.clearSession()]);
+    } catch (_) {
       rootScaffoldMessengerKey.currentState?.showSnackBar(const SnackBar(
-        content: Text('Logged out successfully.'),
-        duration: Duration(seconds: 1),
+        content: Text('Signed out on this device. Server sign-out could not be confirmed.'),
       ));
+    } finally {
+      _showLogin();
     }
   }
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      navigatorKey: _navigation,
       title: 'TransactAI',
       debugShowCheckedModeBanner: false,
       theme: AppTheme.darkTheme,
@@ -226,57 +197,15 @@ class _TransactAIAppState extends State<TransactAIApp> {
           key: const ValueKey('locked'),
           mode: PinScreenMode.verify,
           onSuccess: () => setState(() => _status = AppStatus.authenticated),
-          onLoginInstead: () async {
-            await PinService.clearPin();
-            await AuthService.instance.signOut();
-            await PinService.setLoggedIn(false);
-            setState(() => _status = AppStatus.login);
-          },
+          onLoginInstead: _handleLogout,
         );
 
       case AppStatus.login:
         return LoginScreen(
           key: const ValueKey('login'),
           onLogin: (email, password) async {
-            try {
-              await AuthService.instance.signInWithEmail(email, password);
-            } catch (e) {
-              debugPrint('Email login error: $e');
-              if (mounted) {
-                rootScaffoldMessengerKey.currentState?.showSnackBar(SnackBar(
-                  content: Text(e.toString()),
-                  backgroundColor: AppColors.categoryHealthcare,
-                ));
-              }
-              return;
-            }
-            try {
-              await ApiService.login(email, password);
-            } catch (_) {}
-            
-            await PinService.setLoggedIn(true);
-            if (mounted) setState(() => _status = AppStatus.authenticated);
-          },
-          onPhoneLogin: (phone) async {
-            await PinService.setLoggedIn(true);
-            setState(() => _status = AppStatus.authenticated);
-          },
-          onGoogleLogin: () async {
-            try {
-              final user = await AuthService.instance.signInWithGoogle();
-              if (user == null) return;
-              
-              await PinService.setLoggedIn(true);
-              setState(() => _status = AppStatus.authenticated);
-            } catch (e) {
-              debugPrint('Google login error: $e');
-              if (mounted) {
-                rootScaffoldMessengerKey.currentState?.showSnackBar(SnackBar(
-                  content: Text('Google sign-in failed: $e'),
-                  backgroundColor: AppColors.categoryHealthcare,
-                ));
-              }
-            }
+            await api.login(email, password);
+            await _openNewSession();
           },
           onGoToSignup: () => setState(() => _status = AppStatus.signup),
         );
@@ -284,14 +213,9 @@ class _TransactAIAppState extends State<TransactAIApp> {
       case AppStatus.signup:
         return SignupScreen(
           key: const ValueKey('signup'),
-          onSignup: (name, email, password) async {
-            await AuthService.instance.signUpWithEmail(email, password);
-            try {
-              await ApiService.signup(name, email, password);
-            } catch (_) {}
-            
-            await PinService.setLoggedIn(true);
-            if (mounted) setState(() => _status = AppStatus.authenticated);
+          onSignup: (name, email, phone, password) async {
+            await api.signup(name, email, phone, password);
+            await _openNewSession();
           },
           onGoToLogin: () => setState(() => _status = AppStatus.login),
         );
@@ -299,67 +223,46 @@ class _TransactAIAppState extends State<TransactAIApp> {
       case AppStatus.authenticated:
         return TransactAIShell(
           key: const ValueKey('shell'),
+          dashboardKey: _dashboardKey,
           smsAlerts: _smsAlerts,
           activeAvatarIndex: _avatarIndex,
           onAvatarChanged: (index) => setState(() => _avatarIndex = index),
           onLogout: _handleLogout,
           onFetchSms: _fetchSms,
-          onSmsClassified: (alertBody) {
-            setState(() {
-              final idx = _smsAlerts
-                  .indexWhere((s) => s.body.trim() == alertBody.trim());
-              if (idx != -1) {
-                _smsAlerts[idx] =
-                    _smsAlerts[idx].copyWith(isClassified: true);
-              }
-            });
-          },
-          onNewSmsReceived: (alert) {
-            setState(() {
-              final exists = _smsAlerts.any((s) =>
-                  s.id == alert.id || s.body.trim() == alert.body.trim());
-              if (!exists) {
-                _smsAlerts.add(alert);
-                _smsAlerts.sort((a, b) => b.timestamp.compareTo(a.timestamp));
-              }
-            });
-          },
+          onSmsClassified: _markSaved,
         );
     }
   }
 }
 
 class TransactAIShell extends StatefulWidget {
+  final GlobalKey<DashboardScreenState> dashboardKey;
   final List<SmsAlert> smsAlerts;
   final int activeAvatarIndex;
   final Function(int) onAvatarChanged;
   final VoidCallback onLogout;
   final Future<void> Function() onFetchSms;
-  final Function(String alertBody) onSmsClassified;
-  final Function(SmsAlert) onNewSmsReceived;
+  final ValueChanged<String> onSmsClassified;
 
   const TransactAIShell({
     super.key,
+    required this.dashboardKey,
     required this.smsAlerts,
     required this.activeAvatarIndex,
     required this.onAvatarChanged,
     required this.onLogout,
     required this.onFetchSms,
     required this.onSmsClassified,
-    required this.onNewSmsReceived,
   });
 
   @override
   State<TransactAIShell> createState() => _TransactAIShellState();
 }
 
-class _TransactAIShellState extends State<TransactAIShell> {
+class _TransactAIShellState extends State<TransactAIShell> with WidgetsBindingObserver {
   int _currentIndex = 0;
-  String? _classifyInitialText;
-  String? _pendingClassifyAlertBody;
+  SmsAlert? _selectedAlert;
   Timer? _smsTimer;
-  final GlobalKey<DashboardScreenState> _dashboardKey =
-      GlobalKey<DashboardScreenState>();
 
   @override
   void initState() {
@@ -367,80 +270,55 @@ class _TransactAIShellState extends State<TransactAIShell> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       widget.onFetchSms();
     });
+    WidgetsBinding.instance.addObserver(this);
     _smsTimer = Timer.periodic(const Duration(seconds: 60), (_) {
-      if (mounted) widget.onFetchSms();
-    });
-    _initRealTimeSmsListener();
-  }
-
-  @override
-  void dispose() {
-    _smsTimer?.cancel();
-    super.dispose();
-  }
-
-  void _initRealTimeSmsListener() {
-    SmsService.listenToIncomingSms((SmsAlert alert) async {
-      if (!mounted) return;
-
-      widget.onNewSmsReceived(alert);
-
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text('New SMS from ${alert.sender} — classifying...'),
-        duration: const Duration(seconds: 2),
-      ));
-
-      try {
-        final result = await ApiService.classify(alert.body);
-        widget.onSmsClassified(alert.body);
-        _dashboardKey.currentState?.refreshData();
-
-        // Show notification
-        final category = result['category'] ?? 'Unknown';
-        final amount = result['amount']?.toString() ?? '0';
-        final merchant =
-            result['receiver'] ?? result['receiver_name'] ?? alert.sender;
-
-        await NotificationService.instance.showClassificationNotification(
-          category: category,
-          amount: amount,
-          merchant: merchant,
-        );
-
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content: Text('Classified: $merchant → $category ₹$amount'),
-            backgroundColor: const Color(0xFF1D9E75),
-            duration: const Duration(seconds: 4),
-          ));
-        }
-      } catch (e) {
-        debugPrint('Auto-classify error: $e');
+      if (mounted && WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+        widget.onFetchSms();
       }
     });
   }
 
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _smsTimer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (mounted && state == AppLifecycleState.resumed) {
+      widget.onFetchSms();
+      widget.dashboardKey.currentState?.refreshData();
+    }
+  }
+
+  @override
+  void didUpdateWidget(TransactAIShell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!SmsConsent.enabled.value) _selectedAlert = null;
+  }
+
   void _handleNewTransaction(Transaction txn) {
-    _dashboardKey.currentState?.refreshData();
-    if (_pendingClassifyAlertBody != null) {
-      widget.onSmsClassified(_pendingClassifyAlertBody!);
-      _pendingClassifyAlertBody = null;
+    widget.dashboardKey.currentState?.refreshData();
+    final selected = _selectedAlert;
+    if (selected != null && selected.body.trim() == txn.rawSms?.trim()) {
+      widget.onSmsClassified(selected.id);
     }
   }
 
   void _classifySmsFromFeed(SmsAlert alert) {
     setState(() {
-      _classifyInitialText = alert.body;
+      _selectedAlert = alert;
       _currentIndex = 3;
     });
-    _pendingClassifyAlertBody = alert.body;
   }
 
   @override
   Widget build(BuildContext context) {
     final List<Widget> screens = [
       DashboardScreen(
-        key: _dashboardKey,
+        key: widget.dashboardKey,
         transactions: const [],
         onUpdateTransaction: (_) {},
         onSync: widget.onFetchSms,
@@ -457,9 +335,11 @@ class _TransactAIShellState extends State<TransactAIShell> {
         onFetchSms: widget.onFetchSms,
       ),
       ClassifyScreen(
-        key: ValueKey(_classifyInitialText ?? 'classify-default'),
+        key: ValueKey(_selectedAlert?.id ?? 'classify-default'),
         onAddTransaction: _handleNewTransaction,
-        initialText: _classifyInitialText,
+        initialText: _selectedAlert?.body,
+        eventId: _selectedAlert?.id,
+        smsReceivedAt: _selectedAlert?.timestamp,
       ),
     ];
 
@@ -472,7 +352,7 @@ class _TransactAIShellState extends State<TransactAIShell> {
         if (_currentIndex != 0) {
           setState(() {
             _currentIndex = 0;
-            _classifyInitialText = null;
+            _selectedAlert = null;
           });
         }
         // Already on home — do nothing, don't exit
@@ -494,7 +374,7 @@ class _TransactAIShellState extends State<TransactAIShell> {
           currentIndex: _currentIndex,
           onTap: (index) => setState(() {
             _currentIndex = index;
-            if (index != 3) _classifyInitialText = null;
+            if (index != 3) _selectedAlert = null;
           }),
           items: [
             const BottomNavigationBarItem(

@@ -1,5 +1,6 @@
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter/material.dart';
+import 'transaction_notice.dart';
 
 class NotificationService {
   NotificationService._();
@@ -11,7 +12,7 @@ class NotificationService {
   bool _initialized = false;
 
   /// Call once from main() after Firebase.initializeApp()
-  Future<void> initialize() async {
+  Future<void> initialize({bool requestPermission = true}) async {
     if (_initialized) return;
 
     const androidSettings =
@@ -30,80 +31,51 @@ class NotificationService {
     );
 
     // Request permission on Android 13+
-    await _plugin
-        .resolvePlatformSpecificImplementation<
-            AndroidFlutterLocalNotificationsPlugin>()
-        ?.requestNotificationsPermission();
+    if (requestPermission) {
+      await _plugin
+          .resolvePlatformSpecificImplementation<
+              AndroidFlutterLocalNotificationsPlugin>()
+          ?.requestNotificationsPermission();
+    }
 
     _initialized = true;
   }
 
-  /// Show a notification after an SMS is classified.
-  ///
-  /// [category]  — e.g. "Food", "UPI_Transfer"
-  /// [amount]    — e.g. "259.00"
-  /// [merchant]  — e.g. "Swiggy", "Unknown"
-  Future<void> showClassificationNotification({
-    required String category,
-    required String amount,
-    required String merchant,
-  }) async {
-    if (!_initialized) await initialize();
+  // Order cancellation after any in-flight show(), so a delayed platform
+  // callback cannot put the old account's notification back on screen.
+  Future<void> _pending = Future.value();
 
-    final String title = _titleFor(category);
-    final String body = merchant != 'Unknown' && merchant.isNotEmpty
-        ? '₹$amount spent at $merchant → $category'
-        : '₹$amount classified as $category';
-
-    const androidDetails = AndroidNotificationDetails(
-      'transactai_classification', // channel ID
-      'Transaction Alerts',         // channel name
-      channelDescription: 'Notifications when a banking SMS is classified',
-      importance: Importance.high,
-      priority: Priority.high,
-      icon: '@mipmap/ic_launcher',
-      color: Color(0xFF10B981), // emerald green
-      enableVibration: true,
-      playSound: true,
-    );
-
-    const notificationDetails = NotificationDetails(android: androidDetails);
-
-    await _plugin.show(
-      DateTime.now().millisecondsSinceEpoch ~/ 1000, // unique ID
-      title,
-      body,
-      notificationDetails,
-      payload: category,
-    );
+  Future<void> _enqueue(Future<void> Function() operation) {
+    final next = _pending.then((_) => operation());
+    _pending = next.catchError((Object error) {
+      debugPrint('Transaction notification operation failed: ${error.runtimeType}');
+    });
+    return _pending;
   }
 
-  String _titleFor(String category) {
-    switch (category.toLowerCase()) {
-      case 'food':
-        return '🍔 Food transaction detected';
-      case 'grocery':
-        return '🛒 Grocery transaction detected';
-      case 'fuel':
-        return '⛽ Fuel transaction detected';
-      case 'shopping':
-        return '🛍️ Shopping transaction detected';
-      case 'medical':
-        return '💊 Medical transaction detected';
-      case 'bills':
-        return '📄 Bill payment detected';
-      case 'transport':
-        return '🚗 Transport transaction detected';
-      case 'refund':
-        return '💰 Refund received';
-      case 'salary':
-        return '💵 Salary credited';
-      case 'subscription':
-        return '📱 Subscription payment detected';
-      case 'upi_transfer':
-        return '↗️ UPI Transfer detected';
-      default:
-        return '💳 Transaction classified';
+  Future<void> clearSession() => _enqueue(_plugin.cancelAll);
+
+  Future<void> showTransaction(Map<String, dynamic> result) {
+    if (result['status'] != 'saved' || result['duplicate'] == true) {
+      return Future.value();
     }
+    final notice = transactionNotice(result);
+    // Distinct payments in one SMS sync can arrive in the same second.
+    final id = (result['id'] as String).hashCode & 0x7fffffff;
+    return _enqueue(() async {
+      if (!_initialized) await initialize();
+      const details = AndroidNotificationDetails(
+        'transactai_classification',
+        'Transaction Alerts',
+        channelDescription: 'Notifications when a banking SMS is classified',
+        importance: Importance.high,
+        priority: Priority.high,
+        visibility: NotificationVisibility.private,
+        icon: '@mipmap/ic_launcher',
+        color: Color(0xFF10B981),
+      );
+      await _plugin.show(id, notice.title, notice.body,
+          const NotificationDetails(android: details));
+    });
   }
 }

@@ -26,14 +26,6 @@ def _with_latency(start: float, payload: Dict[str, Any]) -> Dict[str, Any]:
     return payload
 
 
-@router.get("/health")
-def health(request: Request):
-    return {
-        "status": "ok",
-        "model_loaded": bool(getattr(request.app.state, "classifier", None)),
-    }
-
-
 @router.get("/model")
 def model_info():
     metadata_path = OUTPUTS_DIR / "model" / "model_metadata.json"
@@ -66,8 +58,8 @@ def predict(req: PredictRequest, request: Request):
     try:
         result = classifier.predict(req.text)
         return _with_latency(start, result)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Prediction failed: {str(e)}")
+    except Exception:
+        raise HTTPException(status_code=500, detail="Prediction failed") from None
 
 
 @router.post("/predict_top3")
@@ -79,7 +71,8 @@ def predict_top3(req: PredictRequest, request: Request):
             top3 = classifier.predict_top_k(req.text, k=3)
         elif hasattr(classifier, "classifier") and hasattr(classifier.classifier, "predict_top_k"):
             clean_text = classifier.preprocessor.clean(req.text)
-            top3 = classifier.classifier.predict_top_k(req.text, clean_text, k=3)
+            from core.merchants import rank_with_merchant
+            top3 = rank_with_merchant(req.text, classifier.classifier.predict_top_k(req.text, clean_text, k=3), 3)
         else:
             prediction = classifier.predict(req.text)
             top3 = [{"category": prediction["category"], "confidence": prediction["confidence"]}]
@@ -92,5 +85,5 @@ def predict_top3(req: PredictRequest, request: Request):
                 "top3_predictions": top3,
             },
         )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Top-3 prediction failed: {str(e)}")
+    except Exception:
+        raise HTTPException(status_code=500, detail="Top-3 prediction failed") from None

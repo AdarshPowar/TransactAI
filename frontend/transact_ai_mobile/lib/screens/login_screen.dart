@@ -16,6 +16,7 @@ class LoginScreen extends StatefulWidget {
 
   /// Called when the user taps "Continue with Google".
   final VoidCallback? onGoogleLogin;
+  final Future<void> Function(String email)? onResetPassword;
 
   const LoginScreen({
     super.key,
@@ -23,6 +24,7 @@ class LoginScreen extends StatefulWidget {
     required this.onGoToSignup,
     this.onPhoneLogin,
     this.onGoogleLogin,
+    this.onResetPassword,
   });
 
   @override
@@ -116,8 +118,7 @@ class _LoginScreenState extends State<LoginScreen>
     }
 
     _setLoading(true);
-    AuthService.instance
-        .sendPasswordResetEmail(email)
+    widget.onResetPassword!(email)
         .then((_) {
       if (!mounted) return;
       _setLoading(false);
@@ -144,6 +145,8 @@ class _LoginScreenState extends State<LoginScreen>
     try {
       await widget.onLogin(
           _emailController.text.trim(), _passwordController.text);
+    } catch (error) {
+      if (mounted) _setError(error.toString());
     } finally {
       if (mounted) _setLoading(false);
     }
@@ -293,7 +296,7 @@ class _LoginScreenState extends State<LoginScreen>
                       const SizedBox(height: 32),
 
                       // ── Method tabs ─────────────────────────────────────
-                      _MethodTabBar(controller: _tabController),
+                      if (widget.onPhoneLogin != null) _MethodTabBar(controller: _tabController),
                       const SizedBox(height: 28),
 
                       // ── Error banner ────────────────────────────────────
@@ -353,7 +356,7 @@ class _LoginScreenState extends State<LoginScreen>
                           onToggleObscure: () => setState(
                               () => _obscurePassword = !_obscurePassword),
                           onSubmit: _handleEmailLogin,
-                          onForgotPassword: _handleForgotPassword,
+                          onForgotPassword: widget.onResetPassword == null ? null : _handleForgotPassword,
                         )
                       else
                         _PhoneForm(
@@ -400,7 +403,7 @@ class _LoginScreenState extends State<LoginScreen>
                       Row(
                         children: [
                           // Google button
-                          Expanded(
+                          if (widget.onGoogleLogin != null) Expanded(
                             child: _SocialButton(
                               label: 'Google',
                               icon: _GoogleIcon(),
@@ -534,7 +537,7 @@ class _EmailForm extends StatelessWidget {
   final bool isLoading;
   final VoidCallback onToggleObscure;
   final VoidCallback onSubmit;
-  final VoidCallback onForgotPassword;
+  final VoidCallback? onForgotPassword;
 
   const _EmailForm({
     required this.formKey,
@@ -614,7 +617,7 @@ class _EmailForm extends StatelessWidget {
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               _FieldLabel('PASSWORD'),
-              GestureDetector(
+              if (onForgotPassword != null) GestureDetector(
                 onTap: onForgotPassword,
                 child: const Text(
                   'Forgot Password?',

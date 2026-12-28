@@ -1,0 +1,302 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: New single-host TransactAI installation with API Gateway HTTPS and Amplify Hosting.
+Parameters:
+  ArtifactBucket:
+    Type: String
+    AllowedPattern: '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+    Description: Private S3 bucket in this region with the release archive.
+  ReleaseSha256:
+    Type: String
+    AllowedPattern: '^[a-f0-9]{64}$'
+    Description: SHA256 of the archive at phase11/<sha256>.tgz.
+  ImageId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+Resources:
+  Network:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.73.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+  Gateway:
+    Type: AWS::EC2::InternetGateway
+  Attached:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Network
+      InternetGatewayId: !Ref Gateway
+  OriginSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Network
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: 10.73.1.0/24
+      MapPublicIpOnLaunch: true
+  Routes:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Network
+  InternetRoute:
+    Type: AWS::EC2::Route
+    DependsOn: Attached
+    Properties:
+      RouteTableId: !Ref Routes
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref Gateway
+  SubnetRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref Routes
+      SubnetId: !Ref OriginSubnet
+  LinkA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Network
+      CidrBlock: 10.73.2.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+  LinkB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Network
+      CidrBlock: 10.73.3.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+  LinkGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: API Gateway private interfaces only
+      VpcId: !Ref Network
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          CidrIp: 10.73.1.0/24
+  OriginGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Only the VPC link can reach the private origin
+      VpcId: !Ref Network
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          SourceSecurityGroupId: !Ref LinkGroup
+  Owner:
+    Type: AWS::SecretsManager::Secret
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub 'TransactAI ${AWS::StackName} Owner'
+      GenerateSecretString:
+        PasswordLength: 64
+        ExcludePunctuation: true
+  ApiPassword:
+    Type: AWS::SecretsManager::Secret
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub 'TransactAI ${AWS::StackName} ApiPassword'
+      GenerateSecretString:
+        PasswordLength: 64
+        ExcludePunctuation: true
+  Jwt:
+    Type: AWS::SecretsManager::Secret
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub 'TransactAI ${AWS::StackName} Jwt'
+      GenerateSecretString:
+        PasswordLength: 64
+        ExcludePunctuation: true
+  DataSeed:
+    Type: AWS::SecretsManager::Secret
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub 'TransactAI ${AWS::StackName} DataSeed'
+      GenerateSecretString:
+        PasswordLength: 64
+        ExcludePunctuation: true
+  LookupSeed:
+    Type: AWS::SecretsManager::Secret
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub 'TransactAI ${AWS::StackName} LookupSeed'
+      GenerateSecretString:
+        PasswordLength: 64
+        ExcludePunctuation: true
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: Bootstrap
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${ArtifactBucket}/phase11/${ReleaseSha256}.tgz'
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: [!Ref Owner, !Ref ApiPassword, !Ref Jwt, !Ref DataSeed, !Ref LookupSeed]
+              - Effect: Allow
+                Action: cloudformation:SignalResource
+                Resource: !Ref AWS::StackId
+              - Effect: Allow
+                Action:
+                  - ssm:UpdateInstanceInformation
+                  - ssmmessages:CreateControlChannel
+                  - ssmmessages:CreateDataChannel
+                  - ssmmessages:OpenControlChannel
+                  - ssmmessages:OpenDataChannel
+                Resource: '*'
+  Profile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref InstanceRole]
+  Server:
+    Type: AWS::EC2::Instance
+    DependsOn: [InternetRoute, SubnetRoutes]
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    CreationPolicy:
+      ResourceSignal:
+        Timeout: PT25M
+    Properties:
+      ImageId: !Ref ImageId
+      InstanceType: t3.medium
+      IamInstanceProfile: !Ref Profile
+      SubnetId: !Ref OriginSubnet
+      SecurityGroupIds: [!Ref OriginGroup]
+      MetadataOptions:
+        HttpTokens: required
+        HttpPutResponseHopLimit: 1
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            Encrypted: true
+            VolumeType: gp3
+            VolumeSize: 40
+            DeleteOnTermination: false
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-origin'
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euo pipefail
+          export AWS_DEFAULT_REGION='${AWS::Region}'
+          signal() {
+            result=FAILURE
+            if [ "$1" = 0 ]; then result=SUCCESS; fi
+            aws cloudformation signal-resource --stack-name '${AWS::StackId}' --logical-resource-id Server --unique-id bootstrap --status "$result"
+          }
+          trap 'signal $?' EXIT
+          umask 077
+          mkdir -m 700 /opt/transactai
+          cd /opt/transactai
+          aws s3 cp 's3://${ArtifactBucket}/phase11/${ReleaseSha256}.tgz' release.tgz --no-progress
+          echo '${ReleaseSha256}  release.tgz' | sha256sum -c -
+          tar -xzf release.tgz --no-same-owner
+          export SECRET_DB_OWNER='${Owner}' SECRET_DB_API='${ApiPassword}' SECRET_JWT='${Jwt}'
+          export SECRET_DATA='${DataSeed}' SECRET_LOOKUP='${LookupSeed}'
+          export INSTALL_ID=$(echo -n '${AWS::StackId}' | sha256sum | cut -c1-16)
+          bash deploy/aws/install.sh
+  Namespace:
+    Type: AWS::ServiceDiscovery::HttpNamespace
+    Properties:
+      Name: !Sub '${AWS::StackName}-private'
+  Discovery:
+    Type: AWS::ServiceDiscovery::Service
+    Properties:
+      NamespaceId: !Ref Namespace
+      Name: origin
+      Type: HTTP
+  Registration:
+    Type: AWS::ServiceDiscovery::Instance
+    Properties:
+      ServiceId: !Ref Discovery
+      InstanceId: !Ref Server
+      InstanceAttributes:
+        AWS_INSTANCE_IPV4: !GetAtt Server.PrivateIp
+        AWS_INSTANCE_PORT: '8080'
+  Link:
+    Type: AWS::ApiGatewayV2::VpcLink
+    Properties:
+      Name: !Sub '${AWS::StackName}-link'
+      SecurityGroupIds: [!Ref LinkGroup]
+      SubnetIds: [!Ref LinkA, !Ref LinkB]
+  Api:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub '${AWS::StackName}-api'
+      ProtocolType: HTTP
+      DisableExecuteApiEndpoint: false
+  PrivateProxy:
+    Type: AWS::ApiGatewayV2::Integration
+    DependsOn: Registration
+    Properties:
+      ApiId: !Ref Api
+      ConnectionType: VPC_LINK
+      ConnectionId: !Ref Link
+      IntegrationType: HTTP_PROXY
+      IntegrationMethod: ANY
+      IntegrationUri: !GetAtt Discovery.Arn
+      PayloadFormatVersion: '1.0'
+      TimeoutInMillis: 29000
+      RequestParameters:
+        'overwrite:path': '$request.path'
+  DefaultRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: '$default'
+      Target: !Sub 'integrations/${PrivateProxy}'
+  Stage:
+    Type: AWS::ApiGatewayV2::Stage
+    DependsOn: DefaultRoute
+    Properties:
+      ApiId: !Ref Api
+      StageName: '$default'
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingRateLimit: 10
+        ThrottlingBurstLimit: 20
+        DetailedMetricsEnabled: false
+  Web:
+    Type: AWS::Amplify::App
+    Properties:
+      Name: !Sub '${AWS::StackName}-web'
+      Platform: WEB
+      CustomRules:
+        - Source: /delete-account
+          Target: !Sub '${Api.ApiEndpoint}/delete-account'
+          Status: '302'
+  Main:
+    Type: AWS::Amplify::Branch
+    Properties:
+      AppId: !GetAtt Web.AppId
+      BranchName: main
+      EnableAutoBuild: false
+      Stage: PRODUCTION
+Outputs:
+  ApiOrigin:
+    Value: !GetAtt Api.ApiEndpoint
+  PrivacyUrl:
+    Value: !Sub '${Api.ApiEndpoint}/privacy'
+  DeleteAccountUrl:
+    Value: !Sub '${Api.ApiEndpoint}/delete-account'
+  AmplifyAppId:
+    Value: !GetAtt Web.AppId
+  Website:
+    Value: !Sub 'https://main.${Web.DefaultDomain}'
+  ServerId:
+    Value: !Ref Server

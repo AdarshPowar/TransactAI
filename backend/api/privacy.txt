@@ -1,0 +1,39 @@
+TransactAI Privacy Policy
+
+Updated 24 December 2026
+
+What TransactAI does
+
+TransactAI helps you track income, expenses and refunds, assign categories and review spending. This policy covers the TransactAI Android app and its backend.
+
+Account and device data
+
+When you register, the service stores your name, email address, phone number and a password hash. It uses these details to operate your account, authenticate you and separate your ledger from other users. The service keeps hashed refresh tokens for session management. The app stores sign-in tokens on your device, along with preferences such as your optional app PIN, biometric unlock setting, SMS consent and local processing identifiers. Android performs biometric checks.
+
+Optional SMS access
+
+Automatic import is off by default. You can use manual entry without SMS access. If you choose to enable it, Android grants broad inbox access. The app checks recent inbox messages on your phone, including when the app is closed or in the background. It uses the consent time to exclude earlier transactions. It looks for completed bank transactions and filters out messages such as one-time passwords, failed payments and unrelated texts. Detection can miss or misinterpret messages. Review your ledger for errors.
+
+For supported transactions the app sends a short generated description containing the amount, transaction type and any recognized merchant, a receipt time and a hashed identifier for duplicate detection to the TransactAI backend. It does not send the original SMS body, sender address, full bank reference, account number, balance or OTP. The same minimization applies when you paste a message for classification. Do not put personal information or codes in category labels.
+
+How we use and share information
+
+Our server uses rules and a category classifier to process transactions. It stores amounts, transaction types, dates, merchant and category labels, classification scores, duplicate detection hashes, corrections and any budgets you create. These support your ledger, summaries and spending insights. The production service does not use your messages for model training. The app may display transaction details in local notifications, including on the lock screen if permitted by your settings.
+
+TransactAI does not sell your data or provide it to advertisers. Hosting and infrastructure providers may process information to operate the service. Information may also be disclosed when legally required.
+
+Security and retention
+
+Use the service over HTTPS. Passwords and refresh tokens are hashed. The current backend encrypts your profile details, transaction contents, feedback and budget values before writing them to the database. The server decrypts them to provide your account and reports. Record identifiers, links between records, creation times, budget periods, session status and protected lookup indexes remain visible to the database. This protection does not extend to information shown on your phone, the Android inbox or copies created by older versions.
+
+The current transaction and feedback endpoints do not save full SMS bodies or cleaned copies. Older versions may have stored messages. Records, including older messages and session records, may remain while your account exists. Signing out or disabling SMS import does not erase your server history.
+
+Your choices and deletion
+
+Turn off SMS import in the app or revoke the SMS permission in Android settings. This stops future scans. An upload already sent may finish. Signing out turns off import on that device. You can also turn off notifications in Android settings.
+
+To permanently delete your account, open Profile and choose Delete account, or visit /delete-account on the TransactAI service website. Enter your current password and confirm deletion. Once successful, the service removes your profile, transactions, feedback, budgets and session records from its active database. Other devices lose access on their next authenticated request. This does not erase your Android inbox or copies you hold. Clear app storage on other devices to remove local settings. If deployment backups exist, copies may remain until those backups expire.
+
+Privacy questions
+
+Contact the TransactAI developer through the support email listed on the TransactAI Google Play store listing. Do not send bank messages, passwords or one-time codes.

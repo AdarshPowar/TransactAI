@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../models/transaction.dart';
 import '../theme/constants.dart';
+import '../services/app_api.dart';
 import '../services/api_service.dart';
 import 'profile_screen.dart';
 
@@ -11,9 +12,11 @@ class DashboardScreen extends StatefulWidget {
   final VoidCallback onLogout;
   final int activeAvatarIndex;
   final Function(int) onAvatarChanged;
+  final ApiService? client;
 
   const DashboardScreen({
     super.key,
+    this.client,
     required this.transactions,
     required this.onUpdateTransaction,
     required this.onSync,
@@ -29,41 +32,57 @@ class DashboardScreen extends StatefulWidget {
 class DashboardScreenState extends State<DashboardScreen> {
   Map<String, dynamic>? _summary;
   List<Map<String, dynamic>> _apiTransactions = [];
+  int _requestVersion = 0;
   bool _apiLoading = true;
   bool _apiError = false;
 
   // Month filter — null means "All"
   DateTime? _selectedMonth;
 
-  // Filtered transactions based on selected month
-  List<Map<String, dynamic>> get _filteredTransactions {
-    if (_selectedMonth == null) return _apiTransactions;
-    return _apiTransactions.where((tx) {
-      final raw = tx['txn_time'] ?? tx['created_at'] ?? '';
-      if (raw.isEmpty) return false;
-      try {
-        final date = DateTime.parse(raw.toString());
-        return date.year == _selectedMonth!.year &&
-            date.month == _selectedMonth!.month;
-      } catch (_) {
-        return false;
-      }
-    }).toList();
+  ApiService get _client => widget.client ?? api;
+  List<DateTime> _availableMonths = [];
+  String? _nextCursor;
+  bool _loadingMore = false;
+  bool _pageError = false;
+
+  void _selectMonth(DateTime? month) {
+    if (_selectedMonth == month) return;
+    setState(() {
+      _selectedMonth = month;
+      _apiLoading = true;
+      _apiError = false;
+      _apiTransactions = [];
+      _nextCursor = null;
+    });
+    _loadFromApi();
   }
 
-  // Get unique months from transactions for the filter dropdown
-  List<DateTime> get _availableMonths {
-    final months = <DateTime>{};
-    for (final tx in _apiTransactions) {
-      final raw = tx['txn_time'] ?? tx['created_at'] ?? '';
-      if (raw.isEmpty) continue;
-      try {
-        final date = DateTime.parse(raw.toString());
-        months.add(DateTime(date.year, date.month));
-      } catch (_) {}
+  Future<void> _loadMore() async {
+    final cursor = _nextCursor;
+    if (cursor == null || _loadingMore) return;
+    final version = _requestVersion;
+    setState(() {
+      _loadingMore = true;
+      _pageError = false;
+    });
+    try {
+      final page = await _client.getTransactions(
+        limit: 30, month: _selectedMonth, after: cursor,
+      );
+      if (!mounted || version != _requestVersion) return;
+      final entries = (page['results'] as List).cast<Map<String, dynamic>>();
+      setState(() {
+        _apiTransactions.addAll(entries);
+        _nextCursor = page['next_cursor'] as String?;
+        _loadingMore = false;
+      });
+    } catch (_) {
+      if (!mounted || version != _requestVersion) return;
+      setState(() {
+        _loadingMore = false;
+        _pageError = true;
+      });
     }
-    final list = months.toList()..sort((a, b) => b.compareTo(a));
-    return list;
   }
 
   void refreshData() {
@@ -77,22 +96,31 @@ class DashboardScreenState extends State<DashboardScreen> {
   }
 
   Future<void> _loadFromApi() async {
+    final requestVersion = ++_requestVersion;
+    final month = _selectedMonth;
+    final limit = _apiTransactions.length.clamp(30, 200);
     try {
       final results = await Future.wait([
-        ApiService.getSummary(),
-        ApiService.getTransactions(limit: 30),
+        _client.getSummary(month: month),
+        _client.getTransactions(limit: limit, month: month),
       ]);
-      if (!mounted) return;
+      if (!mounted || requestVersion != _requestVersion) return;
+      final page = results[1];
+      final months = (page['available_months'] as List)
+          .cast<String>().map((key) => DateTime.parse('$key-01')).toList();
+      final rows = (page['results'] as List).cast<Map<String, dynamic>>().toList();
       setState(() {
         _summary = results[0];
-        final txList = results[1]['results'] as List<dynamic>? ?? [];
-        _apiTransactions =
-            txList.map((t) => t as Map<String, dynamic>).toList();
+        _availableMonths = months;
+        _apiTransactions = rows;
+        _nextCursor = page['next_cursor'] as String?;
+        _loadingMore = false;
+        _pageError = false;
         _apiLoading = false;
         _apiError = false;
       });
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted || requestVersion != _requestVersion) return;
       setState(() {
         _apiLoading = false;
         _apiError = true;
@@ -105,7 +133,7 @@ class DashboardScreenState extends State<DashboardScreen> {
       'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
       'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'
     ];
-    return '\${months[month.month - 1]} \${month.year}';
+    return '${months[month.month - 1]} ${month.year}';
   }
 
   void _showMonthPicker(BuildContext context) {
@@ -116,8 +144,8 @@ class DashboardScreenState extends State<DashboardScreen> {
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
       ),
-      builder: (_) => Column(
-        mainAxisSize: MainAxisSize.min,
+      builder: (_) => ListView(
+        shrinkWrap: true,
         children: [
           const SizedBox(height: 12),
           Container(
@@ -147,7 +175,7 @@ class DashboardScreenState extends State<DashboardScreen> {
                 ? const Icon(Icons.check, color: Colors.white, size: 18)
                 : null,
             onTap: () {
-              setState(() => _selectedMonth = null);
+              _selectMonth(null);
               Navigator.pop(context);
             },
           ),
@@ -164,7 +192,7 @@ class DashboardScreenState extends State<DashboardScreen> {
                   ? const Icon(Icons.check, color: Colors.white, size: 18)
                   : null,
               onTap: () {
-                setState(() => _selectedMonth = month);
+                _selectMonth(month);
                 Navigator.pop(context);
               },
             );
@@ -179,7 +207,7 @@ class DashboardScreenState extends State<DashboardScreen> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
 
-    // Use API transactions if available, otherwise fall back to mock
+    // Never label an unavailable API response as an empty ledger.
     final displayTransactions = _apiError || _apiLoading
         ? widget.transactions
         : null;
@@ -247,7 +275,7 @@ class DashboardScreenState extends State<DashboardScreen> {
                 child: _apiLoading
                     ? _buildLoadingCard()
                     : _apiError
-                        ? _buildLocalSummary(theme)
+                        ? _buildUnavailableSummary()
                         : _buildApiSummary(theme),
               ),
             ),
@@ -259,10 +287,10 @@ class DashboardScreenState extends State<DashboardScreen> {
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Text('Recent Transactions',
+                    Text('Transactions',
                         style: theme.textTheme.titleMedium),
                     // Month filter dropdown
-                    if (!_apiLoading && !_apiError && _apiTransactions.isNotEmpty)
+                    if (!_apiLoading && !_apiError && (_availableMonths.isNotEmpty || _selectedMonth != null))
                       GestureDetector(
                         onTap: () => _showMonthPicker(context),
                         child: Container(
@@ -328,14 +356,13 @@ class DashboardScreenState extends State<DashboardScreen> {
                   child: Row(
                     children: [
                       Text(
-                        '${_filteredTransactions.length} transactions in ${_monthLabel(_selectedMonth!)}',
+                        "${_summary!['total_transactions']} transactions in ${_monthLabel(_selectedMonth!)}",
                         style: const TextStyle(
                             fontSize: 11, color: AppColors.textMuted),
                       ),
                       const SizedBox(width: 8),
                       GestureDetector(
-                        onTap: () =>
-                            setState(() => _selectedMonth = null),
+                        onTap: () => _selectMonth(null),
                         child: const Text(
                           'Clear',
                           style: TextStyle(
@@ -351,17 +378,24 @@ class DashboardScreenState extends State<DashboardScreen> {
               ),
 
             // API transactions list
-            if (!_apiLoading && !_apiError && _filteredTransactions.isNotEmpty)
+            if (!_apiLoading && !_apiError && _apiTransactions.isNotEmpty) ...[
               SliverList(
                 delegate: SliverChildBuilderDelegate(
-                  (context, i) =>
-                      _ApiTransactionTile(tx: _filteredTransactions[i]),
-                  childCount: _filteredTransactions.length,
+                  (context, i) => _ApiTransactionTile(tx: _apiTransactions[i]),
+                  childCount: _apiTransactions.length,
                 ),
-              )
-            else if (!_apiLoading && !_apiError &&
-                _apiTransactions.isNotEmpty &&
-                _filteredTransactions.isEmpty)
+              ),
+              if (_nextCursor != null)
+                SliverToBoxAdapter(
+                  child: Center(
+                    child: TextButton(
+                      onPressed: _loadingMore ? null : _loadMore,
+                      child: Text(_pageError ? 'Retry loading more' :
+                          _loadingMore ? 'Loading…' : 'Load more transactions'),
+                    ),
+                  ),
+                ),
+            ] else if (!_apiLoading && !_apiError && _selectedMonth != null)
               const SliverToBoxAdapter(
                 child: Center(
                   child: Padding(
@@ -385,7 +419,7 @@ class DashboardScreenState extends State<DashboardScreen> {
                   childCount: displayTransactions.length,
                 ),
               )
-            else
+            else if (!_apiError && !_apiLoading)
               const SliverToBoxAdapter(
                 child: Center(
                   child: Padding(
@@ -420,6 +454,9 @@ class DashboardScreenState extends State<DashboardScreen> {
 
   Widget _buildApiSummary(ThemeData theme) {
     final total = (_summary!['total_spent'] as num?)?.toDouble() ?? 0;
+    final income = (_summary!['total_income'] as num?) ?? 0;
+    final refunds = (_summary!['total_refunds'] as num?) ?? 0;
+    final net = (_summary!['net_cash_flow'] as num?) ?? 0;
     final count = _summary!['total_transactions'] ?? 0;
     final topCat = _summary!['highest_spending_category'] ?? '—';
     final cats =
@@ -433,12 +470,19 @@ class DashboardScreenState extends State<DashboardScreen> {
         border: Border.all(color: AppColors.border),
       ),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        const Text('Total Spent',
-            style: TextStyle(color: AppColors.textSecondary, fontSize: 12)),
+        Text(_selectedMonth == null ? 'Total spent · All time' :
+            'Total spent · ${_monthLabel(_selectedMonth!)}',
+            style: const TextStyle(color: AppColors.textSecondary, fontSize: 12)),
         const SizedBox(height: 4),
         Text('₹${total.toStringAsFixed(2)}',
             style: theme.textTheme.headlineMedium
                 ?.copyWith(color: AppColors.textPrimary)),
+        const SizedBox(height: 12),
+        Wrap(spacing: 12, runSpacing: 6, children: [
+          Text('Income ₹${income.toStringAsFixed(2)}'),
+          if (refunds > 0) Text('Refunds ₹${refunds.toStringAsFixed(2)}'),
+          Text('Net ₹${net.toStringAsFixed(2)}'),
+        ]),
         const SizedBox(height: 12),
         Row(children: [
           _StatChip('$count txns'),
@@ -453,44 +497,12 @@ class DashboardScreenState extends State<DashboardScreen> {
     );
   }
 
-  Widget _buildLocalSummary(ThemeData theme) {
-    final total =
-        widget.transactions.fold<double>(0, (s, t) => s + t.amount);
-    return Container(
-      padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: AppColors.surface,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: AppColors.border),
-      ),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Row(children: [
-          const Text('Total Spent',
-              style:
-                  TextStyle(color: AppColors.textSecondary, fontSize: 12)),
-          const SizedBox(width: 8),
-          Container(
-            padding:
-                const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-            decoration: BoxDecoration(
-              color: Colors.orange.withOpacity(0.15),
-              borderRadius: BorderRadius.circular(4),
-            ),
-            child: const Text('offline',
-                style: TextStyle(fontSize: 9, color: Colors.orange)),
-          ),
-        ]),
-        const SizedBox(height: 4),
-        Text('₹${total.toStringAsFixed(2)}',
-            style: theme.textTheme.headlineMedium
-                ?.copyWith(color: AppColors.textPrimary)),
-        const SizedBox(height: 4),
-        Text('${widget.transactions.length} local transactions',
-            style: const TextStyle(
-                color: AppColors.textMuted, fontSize: 12)),
-      ]),
-    );
-  }
+  Widget _buildUnavailableSummary() => ListTile(
+        leading: const Icon(Icons.cloud_off_outlined),
+        title: const Text('Totals unavailable'),
+        subtitle: const Text('Reconnect to load your latest transactions.'),
+        trailing: TextButton(onPressed: _loadFromApi, child: const Text('Retry')),
+      );
 }
 
 class _StatChip extends StatelessWidget {
@@ -550,11 +562,12 @@ class _ApiTransactionTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final category = tx['predicted_category'] ?? tx['category'] ?? 'Other';
     final amount = (tx['amount'] as num?)?.toDouble() ?? 0;
+    final kind = (tx['transaction_type'] as String? ?? 'expense').replaceAll('_', ' ');
     final receiver = tx['receiver_name'] ?? tx['receiver'] ?? '—';
     final ts = tx['timestamp'] != null
         ? DateTime.tryParse(tx['timestamp'].toString())
         : null;
-    final dateStr = ts != null ? '${ts.day}/${ts.month}' : '';
+    final dateStr = ts != null ? '${ts.day}/${ts.month}/${ts.year}' : '';
 
     return Container(
       margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
@@ -568,7 +581,7 @@ class _ApiTransactionTile extends StatelessWidget {
         Container(
           width: 36, height: 36,
           decoration: BoxDecoration(
-            color: const Color(0xFF534AB7).withOpacity(0.15),
+            color: const Color(0xFF534AB7).withValues(alpha: 0.15),
             borderRadius: BorderRadius.circular(8),
           ),
           child: const Icon(Icons.receipt_long_outlined,
@@ -583,7 +596,7 @@ class _ApiTransactionTile extends StatelessWidget {
                       fontSize: 13, fontWeight: FontWeight.w500,
                       color: AppColors.textPrimary),
                   overflow: TextOverflow.ellipsis),
-              Text('$category · $dateStr',
+              Text('$kind · $category · $dateStr',
                   style: const TextStyle(
                       fontSize: 11, color: AppColors.textMuted)),
             ]),
@@ -617,7 +630,7 @@ class _LocalTransactionTile extends StatelessWidget {
         Container(
           width: 36, height: 36,
           decoration: BoxDecoration(
-            color: AppColors.getCategoryColor(txn.category).withOpacity(0.15),
+            color: AppColors.getCategoryColor(txn.category).withValues(alpha: 0.15),
             borderRadius: BorderRadius.circular(8),
           ),
           child: Icon(Icons.receipt_long_outlined,

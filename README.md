@@ -1,5 +1,7 @@
 # TransactAI – Hybrid Transaction Categorizer
 
+For Docker PostgreSQL 14, runtime secrets, migration order and Android release signing, see the [deployment guide](docs/PHASE4_DEPLOYMENT.md) and the [Phase 4 verification results](docs/audit/PHASE4_VERIFICATION.md).
+
 A production-focused transaction classification service that blends deterministic banking heuristics with a fine‑tuned DistilBERT sequence classifier plus a SentenceTransformer embedding fallback. The goal is to keep deployment lightweight (no large LLM APIs) while sustaining high recall on noisy SMS/e-mail banking notifications.
 
 ## 🔍 Why DistilBERT?

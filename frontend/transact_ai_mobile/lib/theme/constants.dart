@@ -56,6 +56,7 @@ class AppColors {
     case 'bills':
     case 'utilities':
       return const Color.fromARGB(255, 129, 136, 135);
+    case 'travel':
     case 'transport':
     case 'transportation':
       return const Color.fromARGB(255, 0, 0, 0);

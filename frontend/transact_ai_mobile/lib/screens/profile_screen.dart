@@ -3,6 +3,7 @@ import 'package:local_auth/local_auth.dart';
 import '../theme/constants.dart';
 import '../services/pin_service.dart';
 import 'pin_screen.dart';
+import 'privacy_controls.dart';
 
 class ProfileScreen extends StatefulWidget {
   final int activeAvatarIndex;
@@ -20,9 +21,8 @@ class ProfileScreen extends StatefulWidget {
   State<ProfileScreen> createState() => _ProfileScreenState();
 }
 
-bool _biometricEnabled = false;
-
 class _ProfileScreenState extends State<ProfileScreen> {
+  bool _biometricEnabled = false;
   static final List<IconData> avatarIcons = [
     Icons.person_outline,
     Icons.face_retouching_natural_outlined,
@@ -347,10 +347,10 @@ class _ProfileScreenState extends State<ProfileScreen> {
                     _SecurityTile(
                       icon: Icons.fingerprint,
                       title: 'Fingerprint / Face ID',
-                      subtitle: _hasPin
+                        subtitle: _hasPin && _biometricEnabled
                           ? 'Available on PIN screen as alternative'
-                          : 'Set a PIN first to enable biometric login',
-                      trailing: _hasPin
+                            : _hasPin ? 'Biometric login is off' : 'Set a PIN first to enable biometric login',
+                        trailing: _hasPin && _biometricEnabled
                           ? _Badge('ON', AppColors.categoryGroceries)
                           : _Badge('OFF', AppColors.textMuted),
                       onTap: null,
@@ -361,6 +361,11 @@ class _ProfileScreenState extends State<ProfileScreen> {
             ),
 
             const SizedBox(height: 32),
+
+            const SmsControls(),
+            const PrivacyLink(),
+            DeleteAccountButton(onDeleted: widget.onLogout),
+            const SizedBox(height: 20),
 
             // ── Account Section ──────────────────────────────────────────
             const Text(
@@ -402,7 +407,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
   Widget _divider() => Divider(
         height: 1,
-        color: AppColors.border.withOpacity(0.5),
+        color: AppColors.border.withValues(alpha: 0.5),
         indent: 52,
       );
 
@@ -494,7 +499,7 @@ class _Badge extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
       decoration: BoxDecoration(
-        color: color.withOpacity(0.12),
+        color: color.withValues(alpha: 0.12),
         borderRadius: BorderRadius.circular(4),
       ),
       child: Text(

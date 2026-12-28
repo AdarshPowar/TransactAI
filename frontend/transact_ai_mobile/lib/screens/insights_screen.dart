@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 import '../models/transaction.dart';
 import '../theme/constants.dart';
 import '../widgets/donut_chart.dart';
-import '../services/api_service.dart';
+import '../services/app_api.dart';
 
 class InsightsScreen extends StatefulWidget {
   final List<Transaction> transactions;
@@ -30,7 +30,7 @@ class _InsightsScreenState extends State<InsightsScreen> {
   Future<void> _loadSummary() async {
     setState(() { _loading = true; _error = null; });
     try {
-      final data = await ApiService.getSummary();
+      final data = await api.getSummary();
       if (mounted) setState(() { _summary = data; _loading = false; });
     } catch (e) {
       if (mounted) setState(() { _error = 'Could not load insights.'; _loading = false; });
@@ -64,10 +64,7 @@ class _InsightsScreenState extends State<InsightsScreen> {
     final Map<String, double> categorySums = categorySummary.map(
       (k, v) => MapEntry(k, (v as num).toDouble()),
     );
-    final Map<String, int> categoryCounts = {
-  for (var entry in categorySums.entries)
-    entry.key: 1, // default 1 per category since /summary doesn't return counts
-};
+    final categoryCounts = _summary?['category_counts'] as Map<String, dynamic>? ?? {};
 
     final List<DonutChartData> chartData = [];
     categorySums.forEach((cat, amt) {
@@ -100,7 +97,7 @@ class _InsightsScreenState extends State<InsightsScreen> {
             ),
             const SizedBox(height: 4),
             Text(
-              'Spending Insights',
+              'Spending Insights · All time',
               style: Theme.of(context).textTheme.headlineMedium,
             ),
             const SizedBox(height: 32),
@@ -176,7 +173,7 @@ class _InsightsScreenState extends State<InsightsScreen> {
                 itemCount: chartData.length,
                 itemBuilder: (context, index) {
                   final item = chartData[index];
-                  final count = categoryCounts[item.label] ?? 0;
+                  final count = categoryCounts[item.label] as int? ?? 0;
                   final percentage = totalSpent > 0 ? (item.amount / totalSpent * 100).round() : 0;
                   
                   return _buildCategoryDetailRow(

@@ -1,8 +1,9 @@
 import 'package:flutter/material.dart';
 import '../theme/constants.dart';
+import 'privacy_controls.dart';
 
 class SignupScreen extends StatefulWidget {
-  final Future<void> Function(String name, String email, String password) onSignup;
+  final Future<void> Function(String name, String email, String phone, String password) onSignup;
   final VoidCallback onGoToLogin;
 
   const SignupScreen({
@@ -18,6 +19,7 @@ class SignupScreen extends StatefulWidget {
 class _SignupScreenState extends State<SignupScreen> {
   final _formKey = GlobalKey<FormState>();
   final _nameController = TextEditingController();
+  final _phoneController = TextEditingController();
   final _emailController = TextEditingController();
   final _passwordController = TextEditingController();
   final _confirmPasswordController = TextEditingController();
@@ -41,6 +43,7 @@ class _SignupScreenState extends State<SignupScreen> {
   @override
   void dispose() {
     _nameController.dispose();
+    _phoneController.dispose();
     _emailController.dispose();
     _passwordController.dispose();
     _confirmPasswordController.dispose();
@@ -93,6 +96,7 @@ class _SignupScreenState extends State<SignupScreen> {
       await widget.onSignup(
         _nameController.text.trim(),
         _emailController.text.trim(),
+        _phoneController.text.trim(),
         _passwordController.text,
       );
     } catch (e) {
@@ -255,6 +259,42 @@ class _SignupScreenState extends State<SignupScreen> {
                         ),
                         const SizedBox(height: 20),
 
+                        // Phone Field
+                        const Text(
+                          'PHONE NUMBER',
+                          style: TextStyle(
+                            fontSize: 9,
+                            fontWeight: FontWeight.bold,
+                            letterSpacing: 1.0,
+                            color: AppColors.textSecondary,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        TextFormField(
+                          controller: _phoneController,
+                          keyboardType: TextInputType.phone,
+                          style: const TextStyle(color: Colors.white, fontSize: 14),
+                          cursorColor: Colors.white,
+                          decoration: InputDecoration(
+                            hintText: '+919876543210',
+                            hintStyle: const TextStyle(color: AppColors.textMuted),
+                            filled: true,
+                            fillColor: AppColors.surface,
+                            contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
+                            enabledBorder: OutlineInputBorder(
+                              borderSide: const BorderSide(color: AppColors.border, width: 1.0),
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            focusedBorder: OutlineInputBorder(
+                              borderSide: const BorderSide(color: Colors.white, width: 1.0),
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                          ),
+                          validator: (value) => RegExp(r'^\+?[0-9]{1,15}$').hasMatch(value?.trim() ?? '')
+                              ? null : 'Enter up to 15 digits, optionally starting with +',
+                        ),
+                        const SizedBox(height: 20),
+
                         // Password Field
                         const Text(
                           'PASSWORD',
@@ -272,7 +312,7 @@ class _SignupScreenState extends State<SignupScreen> {
                           style: const TextStyle(color: Colors.white, fontSize: 14),
                           cursorColor: Colors.white,
                           decoration: InputDecoration(
-                            hintText: 'Minimum 6 characters',
+                            hintText: 'At least 8 characters, a letter and a digit',
                             hintStyle: const TextStyle(color: AppColors.textMuted),
                             filled: true,
                             fillColor: AppColors.surface,
@@ -302,8 +342,8 @@ class _SignupScreenState extends State<SignupScreen> {
                             if (val == null || val.isEmpty) {
                               return 'Please create a password';
                             }
-                            if (val.length < 6) {
-                              return 'Password must be at least 6 characters';
+                            if (val.length < 8 || !RegExp(r'[a-zA-Z]').hasMatch(val) || !RegExp(r'[0-9]').hasMatch(val)) {
+                              return 'Use at least 8 characters with a letter and a digit';
                             }
                             return null;
                           },
@@ -444,6 +484,7 @@ class _SignupScreenState extends State<SignupScreen> {
                         const Spacer(),
                         const SizedBox(height: 20),
 
+                        const PrivacyLink(),
                         // Go to Login Anchor
                         Row(
                           mainAxisAlignment: MainAxisAlignment.center,

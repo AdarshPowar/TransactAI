@@ -1,107 +1,62 @@
 import re
 from typing import List, Optional
 
-
-# ============================================================
-# 1. AMOUNT EXTRACTION (BANK-GRADE)
-# ============================================================
-
-def extract_amount(text: str) -> Optional[float]:
-    """
-    Extracts amounts like:
-    - ₹450
-    - Rs 1,20,000
-    - 499.50
-    - INR 300
-    """
-    patterns = [
-        r"(?:₹|rs\.?|inr|rupay)?\s*([\d,]{1,9}(?:\.\d{1,2})?)",
-    ]
-
-    for p in patterns:
-        match = re.findall(p, text, flags=re.IGNORECASE)
-        if match:
-            amt = match[0].replace(",", "")
-            try:
-                return float(amt)
-            except:
-                return None
-
-    return None
+if __package__:
+    from .ledger import extract_amount
+else:  # Allow the standalone self-test below.
+    from ledger import extract_amount
 
 
 # ============================================================
 # 2. MERCHANT CLEANUP
 # ============================================================
 
-BAD_TOKENS = {
-    "google", "pay", "gpay", "gp", "upi", "phonepe", "paytm",
-    "using", "via", "transaction", "ref", "refno", "id", "from"
-}
+# A merchant may follow the verb directly or follow the amount.
+_PAYEE = re.compile(
+    r"(?=\b(?:at|to|towards|purchased? from|bought from|merchant\s*[:=-]?)"
+    r"\s+([^\n,;|()]{1,120}))", re.I,
+)
+_END_PAYEE = re.compile(
+    r"\.(?:\s|$)|\s+[-–]\s+|(?:\s+|/)(?:via|using|on|for|with|through|from|"
+    r"by|txn|transaction|upi|utr|rrn|ref(?:erence)?|avl|avail(?:able)?|avbl|bal(?:ance)?|"
+    r"at|date|time|credited|debited|and|a/c|card|account|inr|rs)\b|\s+₹", re.I,
+)
+_NOT_PAYEE = re.compile(
+    r"^(?:a/c|ac|acct|account|bank account|card|atm|your|our|my|you|self|"
+    r"upi|ref|utr|rs|inr|pay|receive|transfer|verify|block|report|call|contact|"
+    r"avoid|cancel|dispute|stop|click|visit|https?|xx+\d*)\b", re.I,
+)
+_UPI_ADDRESS = re.compile(r"[\w.-]+@[\w.-]+")
 
-def cleanup_merchant(name: str) -> str:
-    parts = name.lower().split()
-    filtered = [p for p in parts if p not in BAD_TOKENS]
-    return " ".join(filtered).strip()
 
-
-# ============================================================
-# 3. ADVANCED MERCHANT / RECIPIENT EXTRACTION
-# ============================================================
-
-MERCHANT_PATTERNS = [
-    r"paid to (.+?)(?: using| via| with| for|\.|$)",
-    r"paid at (.+?)(?: using| via| with| for|\.|$)",
-    r"sent to (.+?)(?: using| via| with| for|\.|$)",
-    r"transfer to (.+?)(?: using| via| with| for|\.|$)",
-    r"payment to (.+?)(?: using| via| with| for|\.|$)",
-    r"payment done to (.+?)(?: using| via| with| for|\.|$)",
-    r"purchased from (.+?)(?: using| via| with| for|\.|$)",
-    r"bought from (.+?)(?: using| via| with| for|\.|$)",
-    r"rs\s+[\d,]+\.?\d*\s+(?:paid|sent|transfer|payment)\s+to\s+(.+?)(?: using| via| with| for|\.|$)",
-    r"rs\s+[\d,]+\.?\d*\s+(?:paid|sent|transfer|payment)\s+at\s+(.+?)(?: using| via| with| for|\.|$)",
-]
-
-CREDIT_WORDS = ["credited", "received", "refunded", "reversed", "deposit"]
+def _merchant(fragment: str) -> str | None:
+    value = _END_PAYEE.split(fragment, maxsplit=1)[0].strip(" .:/-")
+    value = " ".join(value.split())
+    if not value or _NOT_PAYEE.match(value) or len(value) > 80:
+        return None
+    if _UPI_ADDRESS.fullmatch(value):
+        return value
+    if not any(c.isalpha() for c in value) or re.search(r"\d{6,}|^\d{1,2}:\d{2}", value):
+        return None
+    return value
 
 
 def extract_recipient(text: str) -> str:
-    t = text.lower().strip()
-
-    # Incoming money → You
-    if any(k in t for k in CREDIT_WORDS):
+    """Extract a named counterparty without treating account or reference digits as a name."""
+    message = " ".join(text.split())
+    if re.search(r"\b(?:refund(?:ed)?|reversal|chargeback)\b", message, re.I):
+        source = re.search(r"\bfrom\s+([^,;|()]{1,120})", message, re.I)
+        return (_merchant(source[1]) if source else None) or "You"
+    if (re.search(r"\b(?:credited|received|deposited|reversed|deposit)\b", message, re.I)
+            and not re.search(r"\b(?:debited|paid|sent|spent)\b", message, re.I)):
         return "You"
 
-    # ----------------------------------------
-    # Pattern-based extraction (TOP PRIORITY)
-    # ----------------------------------------
-    for pat in MERCHANT_PATTERNS:
-        m = re.search(pat, t)
-        if m:
-            merchant = cleanup_merchant(m.group(1).strip())
-            merchant = re.sub(r"\s+", " ", merchant)
-
-            # Keep only top 2 words
-            merchant = " ".join(merchant.split()[:2])
-
-            if merchant:
-                return merchant
-
-    # ----------------------------------------
-    # UPI ID fallback (@oksbi @ybl @upi etc)
-    # ----------------------------------------
-    upi = re.search(r"\b[\w\.-]+@[\w]+\b", t)
-    if upi:
-        return upi.group(0)
-
-    # ----------------------------------------
-    # 10-digit phone fallback
-    # ----------------------------------------
-    phone = re.search(r"\b\d{10}\b", t)
-    if phone:
-        return phone.group(0)
-
-    return "Unknown"
+    # Search each cue independently so an earlier time or account can't hide a later payee.
+    for match in _PAYEE.finditer(message):
+        if name := _merchant(match[1]):
+            return name
+    address = _UPI_ADDRESS.search(message)
+    return address[0].rstrip(".") if address else "Unknown"
 
 
 # ============================================================

@@ -117,3 +117,19 @@ Thumbs.db
 
 backend_structure.txt
 backend.zip
+
+# Runtime secrets and release signing
+.secrets/
+data_keys
+data_keys.*
+*.keyring
+*.taibak
+backup.key
+*.taibak.partial
+.env
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.dpapi
+key.properties

@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:local_auth/local_auth.dart';
 import '../services/pin_service.dart';
-import '../theme/constants.dart';
 
 /// Mode controls whether we're setting a new PIN or verifying an existing one.
 enum PinScreenMode { setup, verify }

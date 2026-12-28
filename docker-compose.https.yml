@@ -1,0 +1,42 @@
+# Use together with docker-compose.yml. Only the TLS listener is published.
+name: transactai-https
+services:
+  postgres:
+    networks: [database]
+  migrate:
+    networks: [database]
+  backend:
+    ports: !reset []
+    networks: [database, api]
+  pgadmin:
+    networks: [database]
+    ports: !reset []
+  gateway:
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      TRANSACTAI_HOST: "${TRANSACTAI_HOST:-localhost}"
+    ports:
+      - "${HTTPS_BIND:-127.0.0.1}:${HTTPS_PORT:-18443}:443"
+    networks: [api]
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    tmpfs:
+      - /config:rw,nosuid,nodev,size=8m
+      - /tmp:rw,nosuid,nodev,size=16m
+
+networks:
+  database:
+    internal: true
+  api:
+
+volumes:
+  caddy_data:

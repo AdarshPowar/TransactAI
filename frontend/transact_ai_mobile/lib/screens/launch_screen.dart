@@ -235,7 +235,6 @@ class _FeatureRow extends StatelessWidget {
   final String detail;
 
   const _FeatureRow({
-    super.key,
     required this.title,
     required this.detail,
   });

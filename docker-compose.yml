@@ -1,79 +1,95 @@
-version: "3.9"
+name: transactai-production
+
+x-api-image: &api-image
+  image: ${TRANSACTAI_IMAGE:-transactai-api:production}
+  build: ./backend
+  read_only: true
+  tmpfs:
+    - /tmp:rw,nosuid,nodev,size=128m
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+x-database: &database
+  DB_HOST: postgres
+  DB_PORT: "5432"
+  DB_NAME: transactai
+  TRANSACTAI_KEYRING_FILE: /run/secrets/data_keys
+  TRANSACTAI_ENV: production
 
 services:
   postgres:
     image: postgres:14
-    container_name: transactai_postgres
-    restart: always
+    restart: unless-stopped
     environment:
       POSTGRES_DB: transactai
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
-    ports:
-      - "5432:5432"
+      POSTGRES_USER: transactai_owner
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_owner
+    secrets: [db_owner]
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  migrate:
+    <<: *api-image
+    command: ["python", "-m", "api.migrate"]
+    restart: "no"
+    healthcheck:
+      disable: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      <<: *database
+      DB_USER: transactai_owner
+      DB_PASS_FILE: /run/secrets/db_owner
+      APP_DB_PASS_FILE: /run/secrets/db_api
+    secrets: [db_owner, db_api, data_keys]
 
   backend:
-    image: transactai-backend
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
-    container_name: transactai_backend
-    restart: always
+    <<: *api-image
+    restart: unless-stopped
     depends_on:
-      - postgres
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     environment:
-      DB_HOST: postgres
-      DB_PORT: 5432
-      DB_NAME: transactai
-      DB_USER: postgres
-      DB_PASS: postgres
+      <<: *database
+      DB_USER: transactai_api
+      DB_PASS_FILE: /run/secrets/db_api
+      JWT_SECRET_KEY_FILE: /run/secrets/jwt
+      ALLOWED_ORIGINS: "${ALLOWED_ORIGINS:-}"
+    secrets: [db_api, jwt, data_keys]
     ports:
-      - "8000:8000"
-    volumes:
-      - ./backend/models:/app/models
-      - ./backend/data:/app/data
-
-  frontend:
-    build:
-      context: ./frontend/transaction_categorization
-      dockerfile: Dockerfile
-    container_name: transactai_frontend
-    restart: always
-    ports:
-      - "3000:3000"
-    depends_on:
-      - backend
+      - "127.0.0.1:${API_PORT:-8000}:8000"
 
   pgadmin:
-    image: dpage/pgadmin4
-    container_name: transactai_pgadmin
+    profiles: ["admin"]
+    image: dpage/pgadmin4:9
     environment:
-      PGADMIN_DEFAULT_EMAIL: admin@admin.com
-      PGADMIN_DEFAULT_PASSWORD: admin
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_DEFAULT_EMAIL:-admin@example.com}
+      PGADMIN_DEFAULT_PASSWORD_FILE: /run/secrets/pgadmin
+    secrets: [pgadmin]
     ports:
-      - "5050:80"
+      - "127.0.0.1:5050:80"
     volumes:
       - pgadmin_data:/var/lib/pgadmin
-    restart: always
 
-  create_db:
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
-    container_name: transactai_create_db
-    command: python /app/create_tables.py
-    depends_on:
-      - postgres
-    environment:
-      DB_HOST: postgres
-      DB_PORT: 5432
-      DB_NAME: transactai
-      DB_USER: postgres
-      DB_PASS: postgres
-    volumes:
-      - ./create_tables.py:/app/create_tables.py:ro
+secrets:
+  data_keys:
+    file: ${TRANSACTAI_KEYRING_PATH:-${TRANSACTAI_SECRETS_DIR:-./.secrets}/data_keys}
+  db_owner:
+    file: ${TRANSACTAI_SECRETS_DIR:-./.secrets}/db_owner
+  db_api:
+    file: ${TRANSACTAI_SECRETS_DIR:-./.secrets}/db_api
+  jwt:
+    file: ${TRANSACTAI_SECRETS_DIR:-./.secrets}/jwt
+  pgadmin:
+    file: ${TRANSACTAI_SECRETS_DIR:-./.secrets}/pgadmin
 
 volumes:
   postgres_data:

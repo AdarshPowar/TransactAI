@@ -1,0 +1,39 @@
+{
+	admin off
+	auto_https off
+	servers {
+		timeouts {
+			read_header 10s
+			read_body 30s
+			write 40s
+			idle 60s
+		}
+	}
+}
+
+# TLS terminates at API Gateway. The origin is reachable only via its VPC link.
+:8080 {
+	header {
+		-Server
+		>Cache-Control "no-store"
+		Strict-Transport-Security "max-age=31536000"
+		>X-Content-Type-Options "nosniff"
+		>Referrer-Policy "no-referrer"
+	}
+	request_body {
+		max_size 1MB
+	}
+	@blocked path /docs /docs/* /redoc /openapi.json /retrain-model
+	respond @blocked 404
+	reverse_proxy backend:8000 {
+		header_up X-Forwarded-Proto https
+		header_down Location ^http:// https://
+		health_uri /ready
+		health_interval 15s
+		health_timeout 5s
+		transport http {
+			dial_timeout 3s
+			response_header_timeout 27s
+		}
+	}
+}

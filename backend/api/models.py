@@ -1,92 +1,145 @@
-# api/models.py
+"""Only metadata, keyed indexes, credential hashes and sealed rows are mapped."""
+import uuid
 
-from sqlalchemy import Column, String, Text, Numeric, DateTime, ForeignKey
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.sql import func
 from sqlalchemy.orm import relationship
-import uuid
+
 from .db import Base
+from .vault import BINDINGS, FIELDS, open_record, seal_record
 
 
-# ============================================================
-# 1. TRANSACTION TABLE (Primary storage)
-# ============================================================
+class EncryptedRow:
+    """Private properties are decrypted lazily and updated only by resealing a whole row."""
+    id = Column(UUID(as_uuid=True), primary_key=True)
+    sealed = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
 
-class Transaction(Base):
+    def __init__(self, **values):
+        table = self.__tablename__
+        self.id = values.pop("id", None) or uuid.uuid4()
+        for field in ("user_id", "transaction_id", "password_hash", "created_at"):
+            if field in values:
+                setattr(self, field, values.pop(field))
+        if table == "transactions":
+            values.setdefault("sender_name", "You")
+            values.setdefault("source", "mobile")
+        self._seal(values)
+
+    def stored(self):
+        return {name: getattr(self, name) for name in (*BINDINGS[self.__tablename__], "sealed")}
+
+    def _seal(self, values):
+        table = self.__tablename__
+        if not values.keys() <= set(FIELDS[table]):
+            raise ValueError("Unsupported private field")
+        if table == "transactions" and values.get("transaction_type") not in {
+            None, "income", "expense", "refund", "transfer", "cash_withdrawal"
+        }:
+            raise ValueError("Invalid transaction type")
+        for field, value in seal_record(table, self.stored(), values).items():
+            setattr(self, field, value)
+
+    def _data(self):
+        row = self.stored()
+        if self.__dict__.get("_snapshot") != row:
+            self._clear_values = open_record(self.__tablename__, row)
+            self._snapshot = row
+        return self._clear_values
+
+    def revise(self, **changes):
+        self._seal({**self._data(), **changes})
+
+    def verify_storage(self):
+        self._data()
+
+
+def private(name):
+    return property(lambda row: row._data()[name])
+
+
+class Transaction(EncryptedRow, Base):
     __tablename__ = "transactions"
-
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-
-    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
-    user = relationship("User")
-
-    # Raw text from notification
-    raw_text = Column(Text, nullable=False)
-
-    # Cleaned text used for model input
-    clean_text = Column(Text, nullable=True)
-
-    # Extracted amount
-    amount = Column(Numeric(12, 2), nullable=True)
-
-    # User always the sender
-    sender_name = Column(String(100), default="You")
-    sender_phone = Column(String(20), nullable=True)
-
-    # Merchant / mobile number (receiver)
-    receiver_name = Column(String(255), nullable=True)
-    receiver_phone = Column(String(20), nullable=True)
-
-    # Extracted or current timestamp
-    txn_time = Column(DateTime, nullable=True)
-
-    # Model output
-    predicted_category = Column(String(100), nullable=True)
-    confidence = Column(Numeric(5, 3), nullable=True)
-
-    # Source of transaction (mobile app)
-    source = Column(String(20), default="mobile")
-
-    # Auto timestamp of insertion
-    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    __table_args__ = (UniqueConstraint("user_id", "dedup_key", name="uq_transactions_owner_event"),)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), index=True)
+    user = relationship("User", back_populates="transactions")
+    dedup_key = Column(String(64))
+    raw_text = private("raw_text")
+    clean_text = private("clean_text")
+    amount = private("amount")
+    transaction_type = private("transaction_type")
+    sender_name = private("sender_name")
+    sender_phone = private("sender_phone")
+    receiver_name = private("receiver_name")
+    receiver_phone = private("receiver_phone")
+    txn_time = private("txn_time")
+    predicted_category = private("predicted_category")
+    confidence = private("confidence")
+    source = private("source")
 
 
-# ============================================================
-# 2. FEEDBACK TABLE (For retraining the model)
-# ============================================================
-
-class Feedback(Base):
+class Feedback(EncryptedRow, Base):
     __tablename__ = "feedback"
+    transaction_id = Column(UUID(as_uuid=True), ForeignKey("transactions.id"), unique=True)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id"))
+    user = relationship("User", back_populates="feedback_rows")
+    message = private("message")
+    clean_text = private("clean_text")
+    amount = private("amount")
+    receiver_name = private("receiver_name")
+    chosen_category = private("chosen_category")
 
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
 
-    # Original incoming text
-    message = Column(Text, nullable=False)
-
-    # Cleaned text that training pipeline will use
-    clean_text = Column(Text, nullable=True)
-
-    # Extracted numeric amount
-    amount = Column(Numeric(12, 2), nullable=True)
-
-    # Merchant/receiver extracted
-    receiver_name = Column(String(255), nullable=True)
-
-    # User-selected correct category
-    chosen_category = Column(String(100), nullable=False)
-
-    # Auto timestamp
-    created_at = Column(DateTime(timezone=True), server_default=func.now())
-
-class User(Base):
+class User(EncryptedRow, Base):
     __tablename__ = "users"
-
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    first_name = Column(String(100), nullable=False)
-    last_name = Column(String(100), nullable=True)
-    gender = Column(String(20), nullable=True)
-    email = Column(String(200), unique=True, nullable=True)
-    phone = Column(String(15), unique=True, nullable=False)
+    email_key = Column(String(64), unique=True)
+    phone_key = Column(String(64), unique=True, nullable=False)
     password_hash = Column(String(255), nullable=False)
 
-    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    first_name = private("first_name")
+    last_name = private("last_name")
+    gender = private("gender")
+    email = private("email")
+    phone = private("phone")
+
+    transactions = relationship("Transaction", order_by=Transaction.created_at, back_populates="user")
+    refresh_tokens = relationship("RefreshToken", order_by="RefreshToken.created_at", back_populates="user")
+    feedback_rows = relationship("Feedback", back_populates="user")
+
+
+class RefreshToken(Base):
+    __tablename__ = "refresh_tokens"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+
+    user_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id"),
+        nullable=False,
+        index=True,
+    )
+
+    token_hash = Column(
+        String(128),
+        nullable=False,
+    )  # Argon2id hash of the raw refresh-token JWT string
+
+    is_active = Column(
+        Boolean,
+        nullable=False,
+        default=True,
+    )  # soft-delete: True = valid, False = revoked/rotated
+
+    created_at = Column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+    )
+
+    expires_at = Column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    # Relationship back to user
+    user = relationship("User", back_populates="refresh_tokens")

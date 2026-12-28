@@ -1,25 +1,21 @@
 from fastapi import FastAPI, HTTPException, Depends, Query, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictStr, condecimal, constr
 from typing import Optional, Dict
-from psycopg2 import pool
-import psycopg2, traceback, os
-from dotenv import load_dotenv
-from datetime import datetime
+import traceback, os
 from sqlalchemy.orm import Session
-from sqlalchemy import desc, asc, func
-import pandas as pd
 from datetime import datetime
-from fastapi import FastAPI
-# ============================================================
-# 1. LOAD ENVIRONMENT VARIABLES FIRST!
-# ============================================================
-load_dotenv() 
+from decimal import Decimal
+from uuid import UUID, uuid4
+from heapq import nlargest, nsmallest
+from fastapi.responses import JSONResponse
+from api.vault import StorageError, seal_record
+from api.keyring import configured_ring
 
-# ============================================================
-# 2. NOW WE CAN IMPORT LOCAL MODULES
-# ============================================================
-# >>>>>>> main
+from api.settings import PRODUCTION
+from api.config import ALLOWED_ORIGINS
+from api.health import model_loaded, verify_database, router as health_router
+
 # Core modules
 try:
     from backend.core.preprocessor import (
@@ -28,7 +24,6 @@ try:
         extract_recipient,
         TransactionPreprocessor,
     )
-    from backend.core.inference import TransactionClassifier, create_predictor
 except ModuleNotFoundError:  # pragma: no cover - legacy import fallback
     from core.preprocessor import (
         clean_text_for_model,
@@ -36,115 +31,72 @@ except ModuleNotFoundError:  # pragma: no cover - legacy import fallback
         extract_recipient,
         TransactionPreprocessor,
     )
-    from core.inference import TransactionClassifier, create_predictor
 
 # Routers
-from api.models import Transaction, Feedback
-from api.db import get_db
+from api.models import Feedback, Transaction
+from api.ledger import WITHHELD, entry_type, find_replay, record_transaction, sms_time, summarize, owned_transactions
+from api.privacy import router as privacy_router, validate_label
+from core.merchants import safe_merchant as merchant_label
+from core.ledger import transaction_type
+from api.db import TESTING, engine, get_db
+from api.dependencies import get_current_user
 from api.insights import router as insights_router
 from api.budget import router as budget_router
-# <<<<<<< feature/frontend-fix
 from api.predict import router as predict_router
-# >>>>>>> main
+from api.routers.auth import router as auth_router
 
-# Training integration
-try:
-    from backend.training.train_model import train_with_feedback
-except ModuleNotFoundError:  # pragma: no cover - legacy import fallback
-    from training.train_model import train_with_feedback
-
-# <<<<<<< feature/frontend-fix
-# ============================================================
-# 3. FASTAPI APP INITIALIZATION (Only One!)
-# ============================================================
+from api.database import pool as db_pool, transaction_cursor
 
 # ============================================================
-# Load environment variables
+# 3. FASTAPI APP INITIALIZATION
 # ============================================================
 
-load_dotenv()
-
-
-# ============================================================
-# FastAPI App
-# ============================================================
-
-# >>>>>>> main
 app = FastAPI(
     title="TransactAI API",
     version="2.0",
-    description="Smart Financial Transaction Categorization API + ML Retraining",
+    description="Financial transaction categorization and ledger API",
 )
 
-# CORS
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "*", # Tighten this later for production
-        "http://localhost:3000",
-        "http://192.168.1.35:3000",
-        "https://your-frontend.vercel.app",
-        "content://",
-    ],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# --- HEALTH ROUT ADDED --
-@app.api_route("/health", methods=["GET", "HEAD"], tags=["System"])
-def health_check():
-    return {
-        "success": True,
-        "message": "Server is healthy",
-        "timestamp": datetime.utcnow().isoformat() + "Z"
-    }
-
-#----------------------------------------
-
-# <<<<<<< feature/frontend-fix
-# ============================================================
-# PostgreSQL Connection Pool (Legacy)
-# ============================================================
-
-# ============================================================
-# PostgreSQL Connection Pool (Legacy)
-# ============================================================
-
-# >>>>>>> main
-try:
-    db_pool = psycopg2.pool.SimpleConnectionPool(
-        1,
-        10,
-        host=os.getenv("DB_HOST"),
-        port=os.getenv("DB_PORT"),
-        database=os.getenv("DB_NAME"),
-        user=os.getenv("DB_USER"),
-        password=os.getenv("DB_PASS"),
-    )
-    print("✅ PostgreSQL Connection Pool Established")
-except Exception as e:
-    print("❌ DB Pool Error:", e)
-    raise
+app.include_router(health_router)
+app.include_router(privacy_router)
 
 
-# ============================================================
+@app.exception_handler(StorageError)
+async def storage_unavailable(request, exc):
+    return JSONResponse(status_code=503, content={"detail": "Protected account data unavailable"})
+
+
 # Load ML Model on Startup
 # ============================================================
 
 processor = TransactionPreprocessor()
 
-try:
+def _load_classifier():
+    try:
+        from backend.core.inference import TransactionClassifier, create_predictor
+    except ModuleNotFoundError:  # pragma: no cover - legacy import fallback
+        from core.inference import TransactionClassifier, create_predictor
     runtime = os.getenv("TRANSACTAI_INFERENCE_BACKEND")
-    classifier = create_predictor(runtime=runtime) if runtime else TransactionClassifier()
-    app.state.classifier = classifier
-    print("✅ Classifier Loaded into app.state.classifier")
-except Exception as e:
-    print("❌ Failed to load classifier:", e)
-    print("⚠️  Continuing without classifier - model may need training")
-    # Create a minimal classifier that will fail gracefully
-    classifier = None
-    app.state.classifier = None
+    return create_predictor(runtime=runtime) if runtime else TransactionClassifier()
+
+
+app.state.classifier = None
+if not TESTING:
+    try:
+        app.state.classifier = _load_classifier()
+        print("✅ Classifier Loaded into app.state.classifier")
+    except Exception:
+        if PRODUCTION:
+            raise
+        traceback.print_exc()
 
 
 # ============================================================
@@ -177,9 +129,10 @@ class ClassificationRequest(BaseModel):
 class ManualCategoryRequest(BaseModel):
     message: str
     category: str
-    amount: Optional[float]
-    receiver: Optional[str]
-    clean_text: Optional[str]
+    amount: Optional[condecimal(ge=0, max_digits=12, decimal_places=2)] = None
+    event_id: Optional[constr(strip_whitespace=True, min_length=1, max_length=160)] = None
+    sms_received_at: Optional[StrictStr] = None
+    receiver: Optional[str] = None
 
 
 class FeedbackModel(BaseModel):
@@ -207,6 +160,7 @@ app.include_router(insights_router, prefix="/insights")
 app.include_router(budget_router, prefix="/budget")
 app.include_router(predict_router, prefix="/api")    # FIXED: Prediction endpoint enabled
 app.include_router(predict_router)
+app.include_router(auth_router, prefix="/auth")
 
 
 # ============================================================
@@ -214,176 +168,109 @@ app.include_router(predict_router)
 # ============================================================
 
 @app.post("/classify")
-def classify(payload: Dict, db: Session = Depends(get_db)):
+def classify(payload: Dict, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
     """
     Main classification endpoint. Uses consistent preprocessing everywhere.
     """
     text = payload.get("sms_text") or payload.get("message")
-    if not text:
+    if not isinstance(text, str) or not text.strip():
         raise HTTPException(status_code=400, detail="Missing 'sms_text' or 'message' field")
+    text = text.strip()
+    event_id = payload.get("event_id")
+    if event_id is not None:
+        if not isinstance(event_id, str) or not 1 <= len(event_id.strip()) <= 160:
+            raise HTTPException(422, "Invalid event ID")
+        event_id = event_id.strip()
 
-    # Use consistent preprocessing
-    cleaned = clean_text_for_model(text)
+    received_at = sms_time(payload.get("sms_received_at"))
+    kind = transaction_type(text)
     amount = extract_amount(text)
-    receiver = extract_recipient(text)
-    txn_time = datetime.now()
-
-    # Check if classifier is available
-    if app.state.classifier is None:
+    if kind == "ignored" or amount is None:
         return {
-            "status": "low_confidence",
-            "confidence": 0.0,
-            "options": CATEGORIES,
-            "allow_new_category": True,
-            "amount": amount,
-            "receiver": receiver,
-            "merchant": receiver,
-            "clean_text": cleaned,
-            "raw_text": text,
-            "message": "Model not loaded - please train the model first",
+            "status": "ignored" if kind == "ignored" else "needs_review",
+            "message": "No completed transaction." if kind == "ignored" else "No single reliable transaction amount.",
+            "amount": None, "transaction_type": kind, "confidence": 0.0,
         }
 
-    # Hybrid model classification
-    try:
-        result = app.state.classifier.predict(text, cleaned)
-        cat = result.get("category", "Others")
-        conf = result.get("confidence", result.get("ml_prob", 0.0))
-    except Exception as e:
-        print(f"❌ Classification error: {e}")
-        traceback.print_exc()
-        # Fallback to low confidence
-        return {
-            "status": "low_confidence",
-            "confidence": 0.0,
-            "options": CATEGORIES,
-            "allow_new_category": True,
-            "amount": amount,
-            "receiver": receiver,
-            "merchant": receiver,
-            "clean_text": cleaned,
-            "raw_text": text,
-        }
-
-    # Save only if confidence is good
-    if conf >= 0.6:
+    replay = find_replay(db, current_user.id, text, amount, kind, event_id)
+    if replay:
+        return replay
+    receiver = merchant_label(extract_recipient(text))
+    # The classifier supplies a category only. It cannot change money or direction.
+    result = {}
+    if app.state.classifier is not None:
         try:
-            txn = Transaction(
-                raw_text=text,
-                clean_text=cleaned,
-                amount=amount,
-                sender_name="You",
-                receiver_name=receiver,
-                txn_time=txn_time,
-                predicted_category=cat,
-                confidence=float(conf),
-                source="mobile",
-            )
-            db.add(txn)
-            db.commit()
-
-            return {
-                "status": "saved",
-                "category": cat,
-                "confidence": float(conf),
-                "amount": amount,
-                "receiver": receiver,
-                "merchant": receiver,
-            }
-        except Exception as e:
-            print(f"❌ Database error: {e}")
+            result = app.state.classifier.predict(text)
+        except Exception:
+            if PRODUCTION:
+                raise HTTPException(503, "Classification unavailable") from None
             traceback.print_exc()
-            db.rollback()
-            # Return classification even if DB save fails
-            return {
-                "status": "classified",
-                "category": cat,
-                "confidence": float(conf),
-                "amount": amount,
-                "receiver": receiver,
-                "merchant": receiver,
-                "message": "Classification successful but database save failed",
-            }
-
-    # Low confidence → Ask user
+    confidence = float(result.get("confidence", result.get("ml_prob")) or 0)
+    if confidence >= 0.6 and kind != "unknown":
+        return record_transaction(
+            db, current_user.id, message=text, amount=amount, kind=kind, event_id=event_id,
+            category=result.get("category") or "Others", receiver=receiver,
+            confidence=confidence, received_at=received_at,
+        )
     return {
-        "status": "low_confidence",
-        "confidence": float(conf),
-        "options": CATEGORIES,
-        "allow_new_category": True,
-        "amount": amount,
-        "receiver": receiver,
-        "merchant": receiver,
-        "clean_text": cleaned,
-        "raw_text": text,
+        "status": "low_confidence", "confidence": confidence, "transaction_type": kind,
+        "options": _category_options(db, current_user.id), "allow_new_category": True, "amount": amount,
+        "receiver": receiver, "merchant": receiver,
     }
 
 
-# ============================================================
-# Manual Category Selection
-# ============================================================
-
 @app.post("/manual-category")
-def manual_category(request: ManualCategoryRequest, db: Session = Depends(get_db)):
-    """
-    Manual category selection. Uses consistent preprocessing.
-    """
-    if not request.message or not request.category:
-        raise HTTPException(status_code=400, detail="Missing required fields")
-
-    # Use consistent preprocessing if clean_text not provided
-    cleaned = request.clean_text if request.clean_text else clean_text_for_model(request.message)
-    amount = request.amount if request.amount else extract_amount(request.message)
-    receiver = request.receiver if request.receiver else extract_recipient(request.message)
-
-    # Save transaction + feedback for retraining
-    txn = Transaction(
-        raw_text=request.message,
-        clean_text=cleaned,
-        amount=amount,
-        sender_name="You",
-        receiver_name=receiver,
-        txn_time=datetime.now(),
-        predicted_category=request.category,
-        confidence=0.0,
-        source="mobile",
+def manual_category(request: ManualCategoryRequest, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    message, category = request.message.strip(), request.category.strip()
+    if not message or not category:
+        raise HTTPException(400, "Missing required fields")
+    validate_label(category)
+    kind = transaction_type(message, category)
+    if kind in ("ignored", "unknown"):
+        raise HTTPException(422, "No unambiguous completed transaction")
+    parsed = extract_amount(message)
+    # A manually entered amount is valid for a free-form entry with no
+    # numbers. Never substitute a client-provided balance or ID for an SMS amount.
+    if parsed is None and any(c.isdigit() for c in message):
+        raise HTTPException(422, "No single reliable transaction amount")
+    amount = parsed or request.amount
+    if not amount:
+        raise HTTPException(422, "A positive amount is required")
+    receiver = (request.receiver or "").strip()
+    if not receiver or receiver.casefold() == "unknown":
+        receiver = merchant_label(extract_recipient(message))
+    else:
+        validate_label(receiver)
+    return record_transaction(
+        db, current_user.id, message=message, amount=amount, kind=kind, category=category,
+        receiver=receiver, received_at=sms_time(request.sms_received_at),
+        confidence=0,
+        event_id=request.event_id, manual=True,
     )
-
-    feedback_row = Feedback(
-        message=request.message,
-        clean_text=cleaned,
-        amount=amount,
-        receiver_name=receiver,
-        chosen_category=request.category,
-    )
-
-    try:
-        db.add(txn)
-        db.add(feedback_row)
-        db.commit()
-    except Exception as e:
-        db.rollback()
-        print("❌ Feedback Insert Error:", e)
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail="Failed to save feedback")
-
-    return {"status": "saved_with_feedback", "category": request.category}
 
 
 # ============================================================
 # Add New Category
 # ============================================================
 
+def _category_options(db, owner):
+    # Manual saves already persist the chosen label. Never modify a process-wide
+    # list with a user's private categories.
+    chosen = {row.chosen_category for row in db.query(Feedback).filter(Feedback.user_id == owner)}
+    return list(dict.fromkeys([*CATEGORIES, *sorted(chosen)]))
+
+
 @app.post("/add-category")
-def add_category(payload: Dict):
-
-    new_cat = payload.get("category", "").strip()
-    if not new_cat:
-        raise HTTPException(status_code=400, detail="Category missing")
-
-    if new_cat not in CATEGORIES:
-        CATEGORIES.append(new_cat)
-
-    return {"status": "added", "categories": CATEGORIES}
+def add_category(payload: Dict, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    # Flutter validates the new label here, then persists it via /manual-category.
+    value = payload.get("category")
+    if not isinstance(value, str) or not 1 <= len(value.strip()) <= 100:
+        raise HTTPException(400, "Provide a category of 1 to 100 characters")
+    validate_label(value)
+    categories = _category_options(db, current_user.id)
+    if value.strip() not in categories:
+        categories.append(value.strip())
+    return {"status": "added", "categories": categories}
 
 
 # ============================================================
@@ -399,32 +286,70 @@ def get_transactions(
     limit: int = 50,
     offset: int = 0,
     sort: str = "desc",
+    year: Optional[int] = None,
+    month: Optional[int] = None,
+    after: Optional[UUID] = None,
     db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
 ):
-    query = db.query(Transaction)
+    if offset < 0 or not 1 <= limit <= 200 or (offset and after is not None):
+        raise HTTPException(422, "Invalid page")
+    if (year is None) != (month is None) or (
+            year is not None and not (1 <= year <= 9998 and 1 <= month <= 12)):
+        raise HTTPException(422, "Specify a valid year and month together")
+    lower = None if min_amount is None else Decimal(str(min_amount))
+    upper = None if max_amount is None else Decimal(str(max_amount))
 
-    if category:
-        query = query.filter(Transaction.predicted_category == category)
+    def order(row):
+        return row.txn_time or datetime.min, row.id
 
-    if receiver:
-        query = query.filter(Transaction.receiver_name.ilike(f"%{receiver}%"))
+    def period(row):
+        return (row.txn_time.year, row.txn_time.month) if row.txn_time else None
 
-    if min_amount:
-        query = query.filter(Transaction.amount >= min_amount)
+    # Look up the cursor inside this account. A timestamp alone cannot distinguish
+    # simultaneous transactions. Newer inserts must not shift the following page.
+    boundary = None
+    if after is not None:
+        anchor = db.query(Transaction).filter_by(user_id=current_user.id, id=after).first()
+        if anchor is None or (year is not None and period(anchor) != (year, month)):
+            raise HTTPException(422, "Invalid page cursor")
+        boundary = order(anchor)
+    months = set()
 
-    if max_amount:
-        query = query.filter(Transaction.amount <= max_amount)
+    def matches():
+        for row in owned_transactions(db, current_user.id):
+            if category and row.predicted_category != category:
+                continue
+            if receiver and receiver.casefold() not in (row.receiver_name or "").casefold():
+                continue
+            if lower is not None and (row.amount is None or row.amount < lower):
+                continue
+            if upper is not None and (row.amount is None or row.amount > upper):
+                continue
+            bucket = period(row)
+            if bucket:
+                months.add(bucket)
+            if year is not None and bucket != (year, month):
+                continue
+            if boundary is not None and (order(row) <= boundary if sort == "asc" else order(row) >= boundary):
+                continue
+            yield row
 
-    query = query.order_by(asc(Transaction.txn_time) if sort == "asc" else desc(Transaction.txn_time))
-
-    rows = query.offset(offset).limit(limit).all()
+    # Timestamps are encrypted. Stream the owner's rows and retain a page-sized
+    # heap for cursor requests instead of sorting the entire decrypted ledger.
+    take = nsmallest if sort == "asc" else nlargest
+    page = take(offset + limit + 1, matches(), key=order)[offset:]
+    rows = page[:limit]
 
     return {
         "count": len(rows),
+        "next_cursor": str(rows[-1].id) if len(page) > limit else None,
+        "available_months": [f"{y:04d}-{m:02d}" for y, m in sorted(months, reverse=True)],
         "results": [
             {
                 "id": str(t.id),
-                "raw_text": t.raw_text,
+                "raw_text": WITHHELD,
+                "transaction_type": entry_type(t),
                 "amount": float(t.amount) if t.amount else None,
                 "category": t.predicted_category,
                 "receiver": t.receiver_name,
@@ -441,25 +366,18 @@ def get_transactions(
 # ============================================================
 
 @app.get("/summary")
-def get_summary(db: Session = Depends(get_db)):
+def get_summary(db: Session = Depends(get_db), current_user=Depends(get_current_user)):
 
-    total_spent = db.query(func.sum(Transaction.amount)).scalar() or 0
-    total_transactions = db.query(func.count(Transaction.id)).scalar()
+    summary = summarize(db, current_user.id)
+    category_summary = summary["category_summary"]
 
-    category_data = (
-        db.query(Transaction.predicted_category, func.sum(Transaction.amount))
-        .group_by(Transaction.predicted_category)
-        .all()
-    )
-
-    category_summary = {cat: float(value or 0.0) for cat, value in category_data}
-
-    latest = db.query(Transaction).order_by(desc(Transaction.txn_time)).first()
+    latest = max(owned_transactions(db, current_user.id), key=lambda t: t.txn_time or datetime.min, default=None)
     latest_txn = None
 
     if latest:
         latest_txn = {
             "id": str(latest.id),
+            "transaction_type": entry_type(latest),
             "amount": float(latest.amount) if latest.amount else None,
             "category": latest.predicted_category,
             "receiver": latest.receiver_name,
@@ -469,9 +387,7 @@ def get_summary(db: Session = Depends(get_db)):
     highest_category = max(category_summary, key=category_summary.get) if category_summary else None
 
     return {
-        "total_spent": float(total_spent),
-        "total_transactions": total_transactions,
-        "category_summary": category_summary,
+        **summary,
         "highest_spending_category": highest_category,
         "latest_transaction": latest_txn,
     }
@@ -482,41 +398,45 @@ def get_summary(db: Session = Depends(get_db)):
 # ============================================================
 
 @app.post("/feedback")
-def feedback(data: FeedbackModel):
+def feedback(
+    data: FeedbackModel,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    validate_label(data.predicted)
+    validate_label(data.corrected)
+    if db_pool is None:
+        raise HTTPException(status_code=503, detail="PostgreSQL feedback storage is disabled")
     try:
-        conn = db_pool.getconn()
-        cursor = conn.cursor()
-
-        sql = """
-            INSERT INTO transaction_feedback
-            (user_id, original_text, predicted_category, corrected_category, confidence)
-            VALUES (%s, %s, %s, %s, %s)
-        """
-
-        cursor.execute(
-            sql,
-            (data.user_id, data.raw_text, data.predicted, data.corrected, data.confidence),
-        )
-
-        conn.commit()
-        cursor.close()
-        db_pool.putconn(conn)
+        with transaction_cursor(db_pool) as cursor:
+            record = {"id": uuid4(), "user_id": current_user.id}
+            encrypted = seal_record("transaction_feedback", record, {
+                "original_text": WITHHELD, "predicted_category": data.predicted,
+                "corrected_category": data.corrected, "confidence": data.confidence,
+            })
+            cursor.execute(
+                """
+                INSERT INTO transaction_feedback
+                (id, user_id, sealed)
+                VALUES (%s, %s, %s)
+                """,
+                (record["id"], current_user.id, encrypted["sealed"]),
+            )
 
         return {"status": "success", "message": "feedback stored ✔"}
 
-    except Exception as e:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        raise HTTPException(status_code=500, detail="Feedback write failed") from None
 
 
 # ============================================================
 # Retraining Endpoint
 # ============================================================
 
-@app.post("/retrain-model")
 def retrain_model(background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
     """
     Retrain the model with feedback data. Runs in background.
+    Authorization deferred to Phase 3 (administrative operation).
     """
     rows = db.query(Feedback).all()
     if not rows:
@@ -531,18 +451,21 @@ def retrain_model(background_tasks: BackgroundTasks, db: Session = Depends(get_d
             "Description": r.message,
             "Category": r.chosen_category
         })
+    import pandas as pd
     feedback_df = pd.DataFrame(records)
 
     def _worker(df):
         try:
+            try:
+                from backend.training.train_model import train_with_feedback
+            except ModuleNotFoundError:  # pragma: no cover - legacy import fallback
+                from training.train_model import train_with_feedback
             print("[RETRAIN] started with:", len(df), "records")
             train_with_feedback(df)
             print("[RETRAIN] Training complete")
 
             # Reload classifier
-            runtime = os.getenv("TRANSACTAI_INFERENCE_BACKEND")
-            new_clf = create_predictor(runtime=runtime) if runtime else TransactionClassifier()
-            app.state.classifier = new_clf
+            app.state.classifier = _load_classifier()
             print("[RETRAIN] Model reloaded successfully")
         except Exception as e:
             print("[RETRAIN] Error:", e)
@@ -554,38 +477,36 @@ def retrain_model(background_tasks: BackgroundTasks, db: Session = Depends(get_d
 
 
 # ============================================================
-# Startup Scheduler
-# ============================================================
+# Model training is a local administrative operation.
+if not PRODUCTION:
+    app.add_api_route("/retrain-model", retrain_model, methods=["POST"])
 
-# ============================================================
-# Automatic Table Creation on Startup
-# ============================================================
 
 @app.on_event("startup")
-def create_tables_on_startup():
-    """Create database tables automatically on startup."""
-    try:
-        from api.db import Base, engine
-        print("Creating database tables...")
+def verify_startup():
+    configured_ring()
+    if engine.dialect.name == "postgresql":
+        verify_database()
+    if PRODUCTION:
+        if not model_loaded(app.state.classifier):
+            raise RuntimeError("A loaded classifier is required in production")
+    elif engine.dialect.name == "sqlite":
+        from api.db import Base
         Base.metadata.create_all(bind=engine)
-        print("✅ Database tables created/verified successfully")
-    except Exception as e:
-        print(f"❌ Failed to create tables: {e}")
-        traceback.print_exc()
-        # Don't raise - allow app to start even if tables exist
 
-# ============================================================
+
 # Startup Scheduler (Optional)
 # ============================================================
 
-try:
-    from api.scheduler import run_nightly_retrain
-    @app.on_event("startup")
-    def start_scheduler():
-        try:
-            run_nightly_retrain(app, hour=3, minute=0)
-        except Exception as e:
-            print("Failed to start nightly scheduler:", e)
-except ImportError:
-    print("⚠️  Scheduler module not found - skipping nightly retrain setup")
-
+if not TESTING and not PRODUCTION:
+    try:
+        from api.scheduler import run_nightly_retrain
+    except ImportError:
+        print("⚠️  Scheduler module not found - skipping nightly retrain setup")
+    else:
+        @app.on_event("startup")
+        def start_scheduler():
+            try:
+                run_nightly_retrain(app, hour=3, minute=0)
+            except Exception as e:
+                print("Failed to start nightly scheduler:", e)

@@ -1,43 +1,12 @@
-# Virtual environments
-venv/
-env/
-
-# Python cache
-__pycache__/
-*.pyc
-*.pyo
-
-# OS files
-.DS_Store
-
-# Big folders
-data/
-training/
-logs/
-checkpoints/
-models/classifier_ckpts/
-
-# ML model files (HUGE)
-*.pt
-*.bin
-*.safetensors
-*.pkl
-*.ckpt
-
-# Excel / training datasets
-*.xlsx
-*.csv
-
-# Jupyter notebooks
-*.ipynb
-
-# Git
-.git/
-.gitignore
-
-# IDE files
-.vscode/
-.idea/
-
-# Test output
-*.log
+**
+!backend/requirements-runtime.txt
+!backend/requirements-crypto.txt
+!backend/api/privacy.txt
+!backend/api/**/*.py
+!backend/api/*.py
+!backend/core/*.py
+!backend/migrations/*.sql
+!backend/models/classifier/*.json
+!backend/models/classifier/vocab.txt
+!backend/models/classifier/model.safetensors
+!backend/core/merchant_counts.json

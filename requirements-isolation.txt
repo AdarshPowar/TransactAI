@@ -1,0 +1,11 @@
+# Standalone environment for: python -m pytest test_isolation.py
+fastapi==0.95.2
+cryptography==51.0.1
+pydantic==1.10.22
+SQLAlchemy==2.0.43
+python-dotenv==1.1.1
+psycopg2-binary==2.9.13
+argon2-cffi==25.1.0
+PyJWT==2.15.1
+httpx==0.27.2
+pytest==9.2.0

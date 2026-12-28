@@ -1,0 +1,64 @@
+// Applied by the Flutter app and exercised independently by the signing smoke test.
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.security.PrivateKey
+import java.security.cert.X509Certificate
+
+def props = new Properties()
+def settings = rootProject.file('key.properties')
+if (settings.isFile()) {
+    settings.withInputStream { props.load(it) }
+}
+
+def names = [storeFile: 'ANDROID_UPLOAD_STORE_FILE', storePassword: 'ANDROID_UPLOAD_STORE_PASSWORD',
+             keyAlias: 'ANDROID_UPLOAD_KEY_ALIAS', keyPassword: 'ANDROID_UPLOAD_KEY_PASSWORD']
+def fromEnvironment = names.values().any { System.getenv(it) != null }
+def values = names.collectEntries { key, envName ->
+    [(key): fromEnvironment ? System.getenv(envName) : props.getProperty(key)]
+}
+def missing = names.keySet().findAll { !values[it]?.trim() }
+def filePath = missing ? null : rootProject.file(values.storeFile)
+def releaseConfig = null
+if (!missing) {
+    releaseConfig = android.signingConfigs.create('upload') {
+        storeFile = filePath
+        storePassword = values.storePassword
+        keyAlias = values.keyAlias
+        keyPassword = values.keyPassword
+    }
+}
+android.buildTypes.getByName('release').signingConfig = releaseConfig
+
+// Validate on every release build, including bundle and aggregate builds.
+// Debug and IDE sync do not require any upload credentials.
+def verifyUpload = tasks.register('verifyUploadSigning') {
+    doLast {
+        if (missing) {
+            throw new GradleException("Missing release signing settings: " + missing.join(', '))
+        }
+        if (!filePath.isFile() || filePath.name.equalsIgnoreCase('debug.keystore') ||
+                values.keyAlias.equalsIgnoreCase('androiddebugkey')) {
+            throw new GradleException('Provide a dedicated Android upload keystore and alias.')
+        }
+        try {
+            def store = KeyStore.getInstance(filePath, values.storePassword.toCharArray())
+            def cert = store.getCertificate(values.keyAlias)
+            if (!(cert instanceof X509Certificate) ||
+                    cert.subjectX500Principal.name.toLowerCase(Locale.ROOT).contains('cn=android debug') ||
+                    !(store.getKey(values.keyAlias, values.keyPassword.toCharArray()) instanceof PrivateKey)) {
+                throw new GradleException('A valid non-debug upload key is required.')
+            }
+            cert.checkValidity()
+            def digest = MessageDigest.getInstance('SHA-256').digest(cert.encoded).encodeHex().toString()
+            logger.lifecycle("Upload certificate SHA-256: " + digest)
+        } catch (Exception ignored) {
+            throw new GradleException('Invalid upload keystore, password, alias or certificate.')
+        }
+    }
+}
+tasks.configureEach { task ->
+    if (task.name == 'preReleaseBuild' || task.name == 'validateSigningRelease' ||
+            task.name == 'packageRelease' || task.name == 'signReleaseBundle') {
+        task.dependsOn(verifyUpload)
+    }
+}

@@ -15,6 +15,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from .merchants import merchant_prediction, rank_with_merchant
 from .preprocessor import TransactionPreprocessor
 from .model import TransactionClassifier as ModelTransactionClassifier
 
@@ -87,6 +88,8 @@ class TransactionClassifier:
         Returns:
             Dict with keys: category, confidence, strategy, metadata
         """
+        if evidence := merchant_prediction(raw_text):
+            return evidence
         if self.classifier.model is None or self.classifier.tokenizer is None:
             # Fallback to rule-based only if model not loaded
             from .rules import RuleEngine
@@ -123,42 +126,29 @@ class TransactionClassifier:
         """
         Predict categories for a batch of texts.
         """
+        if clean_texts is not None and len(clean_texts) != len(raw_texts):
+            raise ValueError("clean_texts must match raw_texts length")
         if self.classifier.model is None or self.classifier.tokenizer is None:
-            # Fallback to rule-based only
-            from .rules import RuleEngine
-            rule_engine = RuleEngine()
-            results = []
-            for raw_text in raw_texts:
-                match = rule_engine.evaluate(raw_text, None, min_confidence=0.5)
-                if match:
-                    results.append({
-                        "category": match.category,
-                        "confidence": float(match.confidence),
-                        "strategy": "RULE",
-                        "ml_prob": None,
-                    })
-                else:
-                    results.append({
-                        "category": "Others",
-                        "confidence": 0.35,
-                        "strategy": "FALLBACK",
-                        "ml_prob": None,
-                    })
+            # Keep the fallback identical to the single-message path.
+            return [self.predict(raw, clean_texts[i] if clean_texts is not None else None)
+                    for i, raw in enumerate(raw_texts)]
+        results = [merchant_prediction(raw) for raw in raw_texts]
+        pending = [i for i, result in enumerate(results) if result is None]
+        if not pending:
             return results
-
-        # Use the model's predict_batch method
-        batch_results = self.classifier.predict_batch(raw_texts, clean_texts)
-        
-        return [
-            {
+        batch_results = self.classifier.predict_batch(
+            [raw_texts[i] for i in pending],
+            [clean_texts[i] for i in pending] if clean_texts is not None else None,
+        )
+        for index, (category, confidence, metadata) in zip(pending, batch_results, strict=True):
+            results[index] = {
                 "category": category,
                 "confidence": float(confidence),
                 "strategy": metadata.get("strategy", "ML"),
                 "ml_prob": float(confidence),
                 "metadata": metadata,
             }
-            for category, confidence, metadata in batch_results
-        ]
+        return results
 
 
 class TransactionPredictor:
@@ -185,11 +175,13 @@ class TransactionPredictor:
         start = time.perf_counter()
         clean_text = self.preprocessor.clean(sms_text)
         category, confidence, _metadata = self.classifier.predict(sms_text, clean_text)
-        top3 = self.classifier.predict_top_k(sms_text, clean_text, k=3)
+        top3 = self.predict_top_k(sms_text, k=3)
         valid_labels = set(self.classifier.get_labels())
         if category not in valid_labels:
             raise RuntimeError(f"Model predicted unknown category '{category}'. Valid labels: {sorted(valid_labels)}")
         latency_ms = (time.perf_counter() - start) * 1000.0
+        if merchant_prediction(sms_text):
+            category, confidence = top3[0]["category"], top3[0]["confidence"]
         if self.enable_latency_logging:
             _log_prediction("pytorch", category, confidence, latency_ms)
 
@@ -203,7 +195,7 @@ class TransactionPredictor:
         if not isinstance(sms_text, str) or not sms_text.strip():
             raise ValueError("sms_text must be a non-empty string.")
         clean_text = self.preprocessor.clean(sms_text)
-        return self.classifier.predict_top_k(sms_text, clean_text, k=k)
+        return rank_with_merchant(sms_text, self.classifier.predict_top_k(sms_text, clean_text, k=k), k)
 
     def explain(self, sms_text: str, top_k: int = 10) -> Dict[str, Any]:
         if not isinstance(sms_text, str) or not sms_text.strip():
@@ -275,10 +267,10 @@ class ONNXTransactionPredictor:
             raise ValueError("sms_text must be a non-empty string.")
         probs = self._predict_probs(sms_text)
         top_indices = probs.argsort()[-min(k, len(probs)):][::-1]
-        return [
+        return rank_with_merchant(sms_text, [
             {"category": self.id2label[int(index)], "confidence": float(probs[int(index)])}
             for index in top_indices
-        ]
+        ], k)
 
     def predict(self, sms_text: str) -> Dict[str, Any]:
         start = time.perf_counter()
