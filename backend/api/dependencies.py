@@ -9,7 +9,7 @@ from jwt import ExpiredSignatureError, InvalidTokenError
 from sqlalchemy.orm import Session
 from typing import Optional
 
-from .auth import decode_user_id
+from .auth import access_identity
 from .db import get_db
 from .models import User
 
@@ -49,7 +49,7 @@ def get_current_user(
         raise HTTPException(status_code=401, detail="Not authenticated")
 
     try:
-        user_id = decode_user_id(credentials.credentials)
+        user_id, version = access_identity(credentials.credentials)
     except ExpiredSignatureError:
         raise HTTPException(status_code=401, detail="Token has expired")
     except InvalidTokenError:
@@ -61,6 +61,8 @@ def get_current_user(
         raise HTTPException(status_code=401, detail="User not found")
 
     user.verify_storage()
+    if user.security.get("version", 0) != version:
+        raise HTTPException(401, "Sign in again")
     return user
 
 
@@ -85,10 +87,11 @@ def get_current_user_optional(
     if credentials is None:
         return None
     try:
-        user_id = decode_user_id(credentials.credentials)
+        user_id, version = access_identity(credentials.credentials)
     except InvalidTokenError:
         return None
-    return db.get(User, user_id)
+    user = db.get(User, user_id)
+    return user if user and user.security.get("version", 0) == version else None
 
 
 def has_role(user: User, role_name: str) -> bool:

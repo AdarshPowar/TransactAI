@@ -1,0 +1,18 @@
+# Opt-in Compose overlay. Keep SMTP credentials outside the project.
+services:
+  backend:
+    networks: [default, mail_egress]
+    secrets: [smtp_user, smtp_password]
+    environment:
+      SMTP_HOST: "${SMTP_HOST:?Set the verified mail provider hostname}"
+      SMTP_PORT: "${SMTP_PORT:-465}"
+      SMTP_FROM: "${SMTP_FROM:?Set a verified sender}"
+      SMTP_USER_FILE: /run/secrets/smtp_user
+      SMTP_PASSWORD_FILE: /run/secrets/smtp_password
+secrets:
+  smtp_user:
+    file: "${TRANSACTAI_SECRETS_DIR:?Set a private directory}/smtp_user"
+  smtp_password:
+    file: "${TRANSACTAI_SECRETS_DIR:?Set a private directory}/smtp_password"
+networks:
+  mail_egress:

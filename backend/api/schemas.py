@@ -126,6 +126,7 @@ class UserProfile(BaseModel):
     id: str = Field(description="User's unique identifier (UUID as string)")
     email: str = Field(description="User's email address")
     first_name: str = Field(default="", description="User's first name")
+    email_verified: bool = False
     last_name: str = Field(default="", description="User's last name")
 
     class Config:

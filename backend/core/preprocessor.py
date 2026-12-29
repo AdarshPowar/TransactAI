@@ -19,7 +19,8 @@ _PAYEE = re.compile(
 _END_PAYEE = re.compile(
     r"\.(?:\s|$)|\s+[-–]\s+|(?:\s+|/)(?:via|using|on|for|with|through|from|"
     r"by|txn|transaction|upi|utr|rrn|ref(?:erence)?|avl|avail(?:able)?|avbl|bal(?:ance)?|"
-    r"at|date|time|credited|debited|and|a/c|card|account|inr|rs)\b|\s+₹", re.I,
+    r"at|date|time|credited|debited|and|a/c|card|account|inr|rs|successful(?:ly)?|"
+    r"bank ref(?:erence)?|of(?=\s*(?:₹|inr|rs\.?)\s*\d))\b|\s+₹", re.I,
 )
 _NOT_PAYEE = re.compile(
     r"^(?:a/c|ac|acct|account|bank account|card|atm|your|our|my|you|self|"
@@ -88,11 +89,12 @@ def semantic_boost(t: str) -> str:
 # 5. CORE MODEL CLEANING — BANKING GRADE
 # ============================================================
 
-NOISE = {
+# Remove longer tokens before their prefixes (gpay before gp).
+NOISE = (
     "google", "gpay", "upi", "phonepe", "paytm",
     "using", "via", "transaction", "ref", "gp",
     "debited", "credited"
-}
+)
 
 def clean_text_for_model(text: str) -> str:
     t = text.lower()

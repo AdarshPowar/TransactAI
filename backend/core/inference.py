@@ -69,9 +69,10 @@ class TransactionClassifier:
                 print(f"[INFO] Loading saved model from: {model_path}")
                 self.classifier.load(dir_path=str(model_path.parent), name=model_path.name)
                 print("[INFO] Model loaded successfully.")
-            except Exception as e:
-                print(f"[WARN] Failed to load saved model: {e}")
-                print("[WARN] Classifier will need to be trained before use.")
+            except Exception:
+                if os.getenv("TRANSACTAI_ENV", "").lower() == "production":
+                    raise
+                logger.warning("Saved classifier could not be loaded. Model readiness is disabled.")
         else:
             print(f"[WARN] Model directory not found: {model_path}")
             print("[WARN] Classifier will need to be trained before use.")

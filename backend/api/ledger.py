@@ -17,6 +17,15 @@ from .vault import lookup
 WITHHELD = "[not retained]"
 
 
+def training_records(db):
+    """Do not train on identical privacy placeholders from modern corrections."""
+    return [
+        {"Description": row.message, "Category": row.chosen_category}
+        for row in db.scalars(select(Feedback))
+        if row.message and row.message.strip() not in ("", WITHHELD) and row.chosen_category
+    ]
+
+
 def entry_type(row):
     # Rows from before migration 002 were stored without a direction.
     return row.transaction_type or transaction_type(row.raw_text, row.predicted_category or "")
@@ -82,7 +91,7 @@ def record_transaction(db, owner, *, message, amount, kind, category, receiver,
     try:
         created = False
         txn = db.scalar(keyed)
-        if txn is None:
+        if txn is None and not (event_id and event_id.startswith("manual-")):
             # Never create a second entry to compensate for a historic parsing
             # mistake. A mismatched amount needs explicit reconciliation.
             legacy = owned.where(Transaction.dedup_key.is_(None)).order_by(Transaction.id)
@@ -99,20 +108,7 @@ def record_transaction(db, owner, *, message, amount, kind, category, receiver,
         _check_posting(txn, amount, kind)
 
         if manual:
-            # Locking the parent serializes corrections with other requests for
-            # this event. A repeated correction updates one feedback record.
-            txn.revise(predicted_category=category, confidence=0)
-            feedback = db.scalar(select(Feedback).where(
-                Feedback.user_id == owner, Feedback.transaction_id == txn.id,
-            ))
-            if feedback is None:
-                feedback = Feedback(
-                    transaction_id=txn.id, user_id=owner, message=WITHHELD,
-                    clean_text=None, amount=amount, receiver_name=receiver, chosen_category=category,
-                )
-                db.add(feedback)
-            else:
-                feedback.revise(chosen_category=category)
+            apply_category(db, txn, category)
 
         result = _saved_result(txn, manual=manual, duplicate=not created)
         db.commit()
@@ -123,6 +119,20 @@ def record_transaction(db, owner, *, message, amount, kind, category, receiver,
     except SQLAlchemyError as exc:
         db.rollback()
         raise HTTPException(500, "Could not save the transaction") from exc
+
+
+def apply_category(db, txn, category):
+    """Caller holds the owner's transaction row lock through commit."""
+    txn.revise(predicted_category=category, confidence=0)
+    feedback = db.scalar(select(Feedback).where(
+        Feedback.user_id == txn.user_id, Feedback.transaction_id == txn.id,
+    ))
+    if feedback is None:
+        db.add(Feedback(transaction_id=txn.id, user_id=txn.user_id, message=WITHHELD,
+                        clean_text=None, amount=txn.amount, receiver_name=txn.receiver_name,
+                        chosen_category=category))
+    else:
+        feedback.revise(chosen_category=category)
 
 
 def owned_transactions(db, owner, start=None, end=None):

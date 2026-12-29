@@ -34,6 +34,7 @@ from api.auth import (
 from api.dependencies import get_current_user
 from api.vault import lookup
 from api.config import ACCESS_TOKEN_EXPIRE_MINUTES
+from api.limits import throttle
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
@@ -82,8 +83,9 @@ def _issue_token_pair(db: Session, user_id: UUID) -> TokenResponse:
     token_id = uuid4()
     refresh_token = create_refresh_token(user_id, token_id=token_id)
     db.add(RefreshToken(id=token_id, user_id=user_id, token_hash=hash_password(refresh_token)))
+    version = db.get(User, user_id).security.get("version", 0)
     return TokenResponse(
-        access_token=create_access_token(user_id),
+        access_token=create_access_token(user_id, **({"version": version} if version else {})),
         refresh_token=refresh_token,
         expires_in=ACCESS_TOKEN_EXPIRE_MINUTES * 60,
     )
@@ -95,8 +97,7 @@ def _check_signup_identity(db: Session, payload: SignupRequest):
         (User.phone_key == lookup("phone", payload.phone))
     ).first()
     if existing is not None:
-        field = "email" if existing.email == payload.email else "phone number"
-        raise HTTPException(status_code=400, detail=f"An account with this {field} already exists.")
+        raise HTTPException(status_code=400, detail="Unable to register with these details.")
 
 
 # ── POST /auth/signup ────────────────────────────────────────────────
@@ -124,6 +125,7 @@ def signup(
             - Duplicate email address or phone number
             - Password too short / invalid
     """
+    throttle("signup", payload.email, 8)
     _check_signup_identity(db, payload)
 
     # Hash the password
@@ -181,7 +183,8 @@ def login(
             - Invalid credentials (email not found or password mismatch)
     """
     # Look up user by email
-    user = db.query(User).filter(User.email_key == lookup("email", payload.email)).first()
+    throttle("login", payload.email, 12)
+    user = db.query(User).filter(User.email_key == lookup("email", payload.email)).with_for_update().first()
     if not user or user.email != payload.email:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -252,6 +255,11 @@ def refresh(
     matching_ids = _matching_refresh_ids(active, refresh_token, token_id)
     if not matching_ids:
         raise HTTPException(status_code=401, detail="Invalid or revoked refresh token")
+
+    # Serialize the consume/issue transaction with password resets. Keep the
+    # expensive token verification outside the row lock.
+    if not db.query(User).filter_by(id=user_id).populate_existing().with_for_update().first():
+        raise HTTPException(401, "Sign in again")
 
     # Recheck active at write time. Only the request that consumes the token
     # may issue its replacement, even when two requests verified the same hash.
@@ -338,6 +346,7 @@ def me(current_user: User = Depends(get_current_user)) -> UserProfile:
     return UserProfile(
         id=str(current_user.id),
         email=current_user.email,
+        email_verified=current_user.security.get("verified", False),
         first_name=current_user.first_name or "",
         last_name=current_user.last_name or "",
     )

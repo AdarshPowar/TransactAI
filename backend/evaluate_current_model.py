@@ -1,8 +1,8 @@
 """
 TransactAI - Current DistilBERT Model Evaluation
 
-Evaluates the currently saved model against the same dataset/split
-used by the training pipeline.
+Evaluates the transformer on the compatible part of the legacy workbook.
+The split cannot establish independence from the saved model's training data.
 
 Expected:
     Dataset: data/training_dataset.xlsx
@@ -38,6 +38,7 @@ from transformers import (
 )
 
 from core.preprocessor import TransactionPreprocessor
+from core.labels import model_label
 
 
 # ============================================================
@@ -46,12 +47,15 @@ from core.preprocessor import TransactionPreprocessor
 
 SEED = 42
 
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATASET_PATH = os.path.join(
+    BASE_DIR,
     "data",
     "training_dataset.xlsx"
 )
 
 MODEL_PATH = os.path.join(
+    BASE_DIR,
     "models",
     "classifier"
 )
@@ -63,8 +67,7 @@ LABEL_COLUMN = "Category"
 
 MAX_LENGTH = 256
 
-# Evaluate only the test set by default.
-# Set to False if you want validation + test.
+# Set to False to run just the test split.
 EVALUATE_VALIDATION = True
 
 BATCH_SIZE = 16
@@ -581,10 +584,6 @@ def evaluate_split(
     print(f"{name.upper()} SET EVALUATION")
     print("=" * 70)
 
-    texts = df["clean_text"].tolist()
-
-    labels = df["Category"].tolist()
-
     # --------------------------------------------------------
     # Label mapping
     # --------------------------------------------------------
@@ -596,15 +595,16 @@ def evaluate_split(
         for idx, label in id2label.items()
     }
 
-    unknown_labels = sorted(
-        set(labels) - set(label2id.keys())
-    )
-
-    if unknown_labels:
-        raise ValueError(
-            "Dataset contains labels that do not exist "
-            f"in the model:\n{unknown_labels}"
-        )
+    total = len(df)
+    mapped = df["Category"].map(lambda label: model_label(label, label2id))
+    unsupported = df.loc[mapped.isna(), "Category"].value_counts().to_dict()
+    df = df.loc[mapped.notna()]
+    if df.empty:
+        raise ValueError("No compatible model labels in this split")
+    print(f"Compatible rows in {name}: {len(df)}/{total}. Excluded counts: {unsupported}")
+    print("All metrics below cover only these rows. Merchant and rule decisions are excluded.")
+    texts = df["clean_text"].tolist()
+    labels = mapped.dropna().tolist()
 
     true_ids = np.array([
         label2id[label]
@@ -674,7 +674,7 @@ def evaluate_split(
     # --------------------------------------------------------
 
     print()
-    print("OVERALL METRICS")
+    print("TRANSFORMER METRICS FOR COMPATIBLE LABELS")
     print("-" * 70)
 
     print(
@@ -828,10 +828,6 @@ def evaluate_split(
 
         conf = confidence[idx]
 
-        original_text = df.iloc[idx][
-            "Description"
-        ]
-
         print()
         print(
             f"Confidence : {conf:.4f}"
@@ -845,9 +841,7 @@ def evaluate_split(
             f"Predicted  : {predicted}"
         )
 
-        print(
-            f"Message    : {original_text}"
-        )
+        print(f"Split row  : {df.index[idx]}")
 
     # --------------------------------------------------------
     # Misclassified examples
@@ -880,10 +874,6 @@ def evaluate_split(
 
         conf = confidence[idx]
 
-        original_text = df.iloc[idx][
-            "Description"
-        ]
-
         print()
         print(
             f"Actual     : {actual}"
@@ -897,11 +887,12 @@ def evaluate_split(
             f"Confidence : {conf:.4f}"
         )
 
-        print(
-            f"Message    : {original_text}"
-        )
+        print(f"Split row  : {df.index[idx]}")
 
     return {
+        "evaluated": len(df),
+        "total": total,
+        "excluded": unsupported,
         "accuracy": float(accuracy),
         "precision": float(precision),
         "recall": float(recall),
@@ -1010,7 +1001,8 @@ def main():
 
     print()
     print("=" * 70)
-    print("FINAL MODEL SUMMARY")
+    print("TRANSFORMER ONLY, COMPATIBLE LABELS")
+    print(f"Test coverage: {test_results['evaluated']}/{test_results['total']}")
     print("=" * 70)
 
     if validation_results is not None:
@@ -1102,7 +1094,7 @@ def main():
         ]
 
         print()
-        print("GENERALIZATION CHECK")
+        print("SPLIT COMPARISON")
         print("-" * 70)
 
         print(
@@ -1122,9 +1114,7 @@ def main():
                 "very close."
             )
 
-            print(
-                "This is a good sign for generalization."
-            )
+            print("A small gap alone cannot establish generalization.")
 
         elif abs(val_acc - test_acc) < 0.05:
 

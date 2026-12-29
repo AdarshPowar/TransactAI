@@ -34,6 +34,11 @@ if engine.dialect.name == "sqlite":
         conn.execute(text("CREATE INDEX IF NOT EXISTS ix_budgets_user_id ON budgets (user_id)"))
 
 
+def validate_period(year, month):
+    if not 1990 <= year <= 9998 or not 1 <= month <= 12:
+        raise HTTPException(422, "Invalid budget month")
+
+
 class BudgetSetRequest(BaseModel):
     year: int
     month: int
@@ -64,6 +69,8 @@ def set_budget(
     """
     Set or update budget for (year, month, category) for the current user.
     """
+    validate_period(payload.year, payload.month)
+    payload.category = payload.category.strip()
     validate_label(payload.category)
     row = dict(id=uuid4(), user_id=current_user.id, year=payload.year, month=payload.month)
     values = dict(category=payload.category, amount=payload.amount)
@@ -105,6 +112,7 @@ def budget_status(
     """
     Returns budget vs spent for a month (and optionally a category) for the current user.
     """
+    validate_period(year, month)
     start = date(year, month, 1)
     if month == 12:
         next_month = date(year + 1, 1, 1)
@@ -144,6 +152,9 @@ def reset_budget(
     """
     Reset (delete) budget entries for the month or for (month+category) for the current user.
     """
+    validate_period(year, month)
+    if category is not None:
+        validate_label(category)
     try:
         if category:
             db.execute(

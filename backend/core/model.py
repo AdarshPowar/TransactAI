@@ -551,9 +551,7 @@ class TransactionClassifier:
         pending_indices: List[int] = []
 
         for idx, (raw, clean) in enumerate(zip(raw_texts, clean_texts)):
-            match = self.rule_engine.evaluate(raw, clean, min_confidence=0.5)
-            if match and match.category not in self.label2id:
-                match = None
+            match = self.rule_engine.for_model(raw, clean, self.label2id, min_confidence=0.5)
             rule_matches[idx] = match
             if match and match.confidence >= self.rule_threshold:
                 outputs[idx] = (
@@ -770,9 +768,11 @@ class TransactionClassifier:
         if not path.exists():
             raise FileNotFoundError(f"Saved model not found at {path}")
 
-        self.tokenizer = AutoTokenizer.from_pretrained(path)
-        self.model = AutoModelForSequenceClassification.from_pretrained(path).to(self.device)
-        self.model.eval()
+        # Publish a ready classifier only after labels and optional assets
+        # have been checked. A partial load must never pass /ready.
+        self.model = self.tokenizer = None
+        tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
+        model = AutoModelForSequenceClassification.from_pretrained(path, local_files_only=True)
 
         meta_path = path / "metadata.json"
         if not meta_path.exists():
@@ -794,6 +794,12 @@ class TransactionClassifier:
             labels = metadata.get("labels", [])
             self.label2id = {label: idx for idx, label in enumerate(labels)}
             self.id2label = {idx: label for label, idx in enumerate(labels)}
+        if (not self.label2id or set(self.id2label) != set(range(model.config.num_labels))
+                or len(self.label2id) != len(self.id2label)
+                or {label: i for i, label in self.id2label.items()} != self.label2id
+                or model.config.id2label != self.id2label
+                or ("labels" in metadata and set(metadata["labels"]) != set(self.label2id))):
+            raise ValueError("Classifier labels do not match the saved model")
         self.rule_threshold = metadata.get("rule_threshold", self.rule_threshold)
         self.ml_threshold = metadata.get("ml_threshold", self.ml_threshold)
         self.embed_threshold = metadata.get("embed_threshold", self.embed_threshold)
@@ -809,12 +815,18 @@ class TransactionClassifier:
 
         centroids_path = path / "label_centroids.pt"
         if centroids_path.exists():
-            payload = torch.load(centroids_path, map_location=self.device)
+            payload = torch.load(centroids_path, map_location=self.device, weights_only=True)
             self.centroid_labels = payload.get("labels", [])
             embeddings = payload.get("embeddings")
-            if embeddings is not None:
-                self.centroid_matrix = embeddings.to(self.device)
+            if (not isinstance(embeddings, torch.Tensor) or embeddings.ndim != 2
+                    or len(self.centroid_labels) != embeddings.shape[0]
+                    or not self.centroid_labels or set(self.centroid_labels) - set(self.label2id)
+                    or not torch.isfinite(embeddings).all()):
+                raise ValueError("Invalid classifier centroids")
+            self.centroid_matrix = embeddings.to(self.device)
         else:
             self.centroid_labels = []
             self.centroid_matrix = None
+        self.tokenizer = tokenizer
+        self.model = model.to(self.device).eval()
 

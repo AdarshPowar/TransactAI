@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import psycopg2
 import pytest
-from sqlalchemy import text
+from sqlalchemy import select, text
 
 from backend.tests.phase2_postgres import BASELINE, LEDGER_DOWN, LEDGER_UP, UP
 
@@ -130,8 +130,10 @@ def test_replay_across_sources_owners_and_corrections(ledger_api):
         assert response.json()["id"] == saved["id"] and response.json()["amount"] == 350
     with engine.connect() as connection:
         from api.vault import open_record
-        rows = [open_record("feedback", row) for row in connection.execute(text(
-            "SELECT * FROM feedback WHERE transaction_id IS NOT NULL")).mappings()]
+        from api.models import Feedback
+        # Use typed UUIDs for the authenticated row identity on both dialects.
+        query = select(Feedback.__table__).where(Feedback.transaction_id.is_not(None))
+        rows = [open_record("feedback", row) for row in connection.execute(query).mappings()]
         assert [(r["chosen_category"], r["amount"]) for r in rows] == [("Shopping", 350)]
     assert get(http, alice, "/summary")["category_summary"] == {"Shopping": 350}
     assert get(http, alice, "/summary")["net_cash_flow"] == 0

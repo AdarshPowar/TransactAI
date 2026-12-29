@@ -1,4 +1,5 @@
 """Deterministic INR parsing and transaction identity. No model or database calls."""
+from dataclasses import dataclass
 from decimal import Decimal
 from hashlib import sha256
 import re
@@ -20,7 +21,7 @@ _VALID = re.compile(
 _MAX = Decimal("9999999999.99")  # transactions.amount NUMERIC(12, 2)
 _ACTION = (
     r"debited|credited|withdrawn|withdrawal|spent|paid|sent|received|transferred|"
-    r"deposited|payment|purchase|refund(?:ed)?|salary|cashback|amount|amt|dr|cr"
+    r"deposited|payment|purchase|refund(?:ed)?|salary|cashback|amount|amt|dr|cr|charged|deducted"
 )
 _BEFORE = re.compile(
     rf"\b(?:{_ACTION})\b(?:\s+(?:by|for|of|with|is|was|amount|amt|in|successfully)){{0,3}}"
@@ -45,6 +46,17 @@ _AUX_AFTER = re.compile(
 _NON_POSTING = re.compile(
     r"\b(?:\d*otp\d*|pin\d*|passcode|password|one[ -]time (?:password|passcode)|verification code|do not share|"
     r"failed|declined|unsuccessful|cancelled|canceled|rejected|pending|scheduled|"
+    r"failure|expired|timed out|processing failed|awaiting (?:approval|confirmation)|"
+    r"(?:not|never) (?:yet )?(?:successful|completed|sent|transferred|refunded|deducted)|"
+    r"(?:could not|unable to) (?:pay|send|transfer|debit|credit|process)|"
+    r"(?:will|would|may|shall) (?:soon )?be (?:refunded|reversed|charged|deposited|paid|transferred)|"
+    r"refund (?:has been |is )?(?:initiated|requested|approved|expected|processing)|"
+    r"in progress|yet to be (?:paid|processed|credited|debited|refunded)|"
+    r"(?:is |has been )?initiated|(?:cannot|could not) be (?:completed|processed)|"
+    r"(?:approve|accept) (?:the |this )?(?:payment|request)|requested (?:money|payment|rs|inr)|"
+    r"requested(?=\s*₹)|"
+    r"(?:sent|received) (?:you )?(?:a |an )?(?:upi |money |payment |collect )?request|"
+    r"(?:security|authentication|authori[sz]ation|login|one[ -]time) code|"
     r"will be (?:debited|credited|deducted|processed)|denied|"
     r"(?:not|never) (?:been )?(?:debited|credited|processed|charged|paid|received)|"
     r"payment request|collect request|requested (?:you |money )?to pay|request(?:ed)? for payment|"
@@ -53,7 +65,7 @@ _NON_POSTING = re.compile(
     r"is due|will debit|to be debited|being processed|not successful|payment reminder|"
     r"will be reversed|will be refunded|refund in progress|insufficient funds|"
     r"upcoming|scheduled debit|mandate created|has been requested|debit request|"
-    r"payment initiated|transaction initiated|processing your payment|refund requested|"
+    r"processing your payment|refund requested|"
     r"request to pay|payment link|pay before|cashback offer|eligible for|up to|upto|"
     r"get cashback|win cashback|could not be processed|has not gone through)\b", re.I,
 )
@@ -84,7 +96,9 @@ def _amount(message: str) -> Decimal | None:
             # mobile numbers, reference IDs and times even near a cue.
             if not (_BEFORE.search(left) or _AFTER.search(right)):
                 continue
-            if re.search(r"(?:[x*]{2,}|\b(?:txn|transaction|id|usd|eur|gbp)|[$£€])\s*$", left):
+            if re.search(r"(?:[x*]{2,}|\b(?:txn|transaction|id|usd|eur|gbp|aed|cad|aud|sgd|jpy)|[$£€])\s*$", left):
+                continue
+            if re.match(r"^\s*(?:usd|eur|gbp|aed|cad|aud|sgd|jpy)\b", right):
                 continue
             if re.search(r"(?:\d[/:.,]|[-+])\s*$", left) or re.match(r"^\s*[/:-]\d|^\s*%", right):
                 continue
@@ -121,11 +135,7 @@ def extract_amount(text: str) -> Decimal | None:
     return _amount(message)
 
 
-def transaction_type(text: str, category: str = "") -> str:
-    """Only explicit user/legacy categories may supply missing direction."""
-    message = _posting_text(text)
-    if _NON_POSTING.search(message):
-        return "ignored"
+def _direction(message: str, category: str) -> str:
     if re.search(r"\b(?:refund(?:ed)?|reversal|reversed|chargeback)\b", message):
         return "refund"
     if re.search(r"\b(?:self[ -]?transfer|own account|between your accounts|to self)\b", message):
@@ -134,10 +144,17 @@ def transaction_type(text: str, category: str = "") -> str:
         return "cash_withdrawal"
     # A statement balance can end in CR or DR independently of the posting.
     direction_text = re.sub(r"\b(?:bal(?:ance)?|limit)\b[^;\n]{0,40}?\d\s*(?:cr|dr)\b", "", message)
-    incoming = re.search(r"\b(?:credited|received|deposited|interest earned|upi[/ ]cr)\b", direction_text)
+    incoming = re.search(
+        r"\b(?:credited|received|deposited|interest earned|upi[/ ]cr|credit alert)\b", direction_text,
+    )
     outgoing = re.search(
         r"\b(?:debited|paid|spent|sent|purchased?|deducted|charged|transferred to|"
-        r"payment (?:to|made|successful)|debit transaction|bought|card\b.{0,32}\bused for)\b", direction_text,
+        r"payment (?:to|made|successful)|debit (?:transaction|alert)|upi[/ ]dr|bought|"
+        r"card\b.{0,32}\bused for|(?:mobile |dth )?recharge\b.{0,50}\bsuccessful|"
+        r"(?:neft|imps|rtgs) transfer\b.{0,60}\bto\b.{0,50}\bsuccessful|"
+        r"upi transaction successful\b.{0,40}\bto|"
+        r"upi transfer of\b.{0,32}\bto\b(?=.{1,80}\b(?:successful|ref(?:erence)?|utr|rrn)\b))\b",
+        direction_text,
     )
     if incoming and outgoing:
         # Common UPI format: "A/c debited ... and <beneficiary> credited".
@@ -162,6 +179,26 @@ def transaction_type(text: str, category: str = "") -> str:
     if label in {"atm_cash", "cash_withdrawal"}:
         return "cash_withdrawal"
     return "expense" if label else "unknown"
+
+
+def transaction_type(text: str, category: str = "") -> str:
+    """Only explicit user/legacy categories may supply missing direction."""
+    message = _posting_text(text)
+    return "ignored" if _NON_POSTING.search(message) else _direction(message, category)
+
+
+@dataclass(frozen=True)
+class Posting:
+    kind: str
+    amount: Decimal | None
+
+
+def parse_notification(text: str, category: str = "") -> Posting:
+    """One normalized decision for automatic and user-confirmed bank alerts."""
+    message = _posting_text(text)
+    if _NON_POSTING.search(message):
+        return Posting("ignored", None)
+    return Posting(_direction(message, category), _amount(message))
 
 
 def transaction_key(text: str, kind: str, event_id: str | None = None) -> str:

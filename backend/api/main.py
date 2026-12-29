@@ -1,8 +1,13 @@
 from fastapi import FastAPI, HTTPException, Depends, Query, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, StrictStr, condecimal, constr
-from typing import Optional, Dict
-import traceback, os
+from typing import Optional, Dict, Literal
+from fastapi.exceptions import RequestValidationError
+from api.limits import auth_source, throttle
+import logging
+import math
+import os
+import traceback
 from sqlalchemy.orm import Session
 from datetime import datetime
 from decimal import Decimal
@@ -16,34 +21,23 @@ from api.settings import PRODUCTION
 from api.config import ALLOWED_ORIGINS
 from api.health import model_loaded, verify_database, router as health_router
 
-# Core modules
-try:
-    from backend.core.preprocessor import (
-        clean_text_for_model,
-        extract_amount,
-        extract_recipient,
-        TransactionPreprocessor,
-    )
-except ModuleNotFoundError:  # pragma: no cover - legacy import fallback
-    from core.preprocessor import (
-        clean_text_for_model,
-        extract_amount,
-        extract_recipient,
-        TransactionPreprocessor,
-    )
+from core.preprocessor import extract_recipient
 
 # Routers
 from api.models import Feedback, Transaction
 from api.ledger import WITHHELD, entry_type, find_replay, record_transaction, sms_time, summarize, owned_transactions
 from api.privacy import router as privacy_router, validate_label
 from core.merchants import safe_merchant as merchant_label
-from core.ledger import transaction_type
+from core.ledger import parse_notification
+from core.labels import AUTO_SAVE_CONFIDENCE
 from api.db import TESTING, engine, get_db
 from api.dependencies import get_current_user
 from api.insights import router as insights_router
 from api.budget import router as budget_router
 from api.predict import router as predict_router
 from api.routers.auth import router as auth_router
+from api.recovery import router as recovery_router
+from api.ledger import apply_category, totals_for
 
 from api.database import pool as db_pool, transaction_cursor
 
@@ -52,6 +46,9 @@ from api.database import pool as db_pool, transaction_cursor
 # ============================================================
 
 app = FastAPI(
+    docs_url=None if PRODUCTION else "/docs",
+    redoc_url=None if PRODUCTION else "/redoc",
+    openapi_url=None if PRODUCTION else "/openapi.json",
     title="TransactAI API",
     version="2.0",
     description="Financial transaction categorization and ledger API",
@@ -69,6 +66,12 @@ app.include_router(health_router)
 app.include_router(privacy_router)
 
 
+@app.exception_handler(RequestValidationError)
+async def validation_error(request, exc):
+    # Pydantic errors can otherwise echo credentials and bank details.
+    return JSONResponse(status_code=422, content={"detail": "Check the submitted fields."})
+
+
 @app.exception_handler(StorageError)
 async def storage_unavailable(request, exc):
     return JSONResponse(status_code=503, content={"detail": "Protected account data unavailable"})
@@ -77,13 +80,10 @@ async def storage_unavailable(request, exc):
 # Load ML Model on Startup
 # ============================================================
 
-processor = TransactionPreprocessor()
+logger = logging.getLogger(__name__)
 
 def _load_classifier():
-    try:
-        from backend.core.inference import TransactionClassifier, create_predictor
-    except ModuleNotFoundError:  # pragma: no cover - legacy import fallback
-        from core.inference import TransactionClassifier, create_predictor
+    from core.inference import TransactionClassifier, create_predictor
     runtime = os.getenv("TRANSACTAI_INFERENCE_BACKEND")
     return create_predictor(runtime=runtime) if runtime else TransactionClassifier()
 
@@ -122,10 +122,6 @@ CATEGORIES = [
 # Schemas
 # ============================================================
 
-class ClassificationRequest(BaseModel):
-    text: str
-
-
 class ManualCategoryRequest(BaseModel):
     message: str
     category: str
@@ -158,9 +154,11 @@ def root():
 
 app.include_router(insights_router, prefix="/insights")
 app.include_router(budget_router, prefix="/budget")
-app.include_router(predict_router, prefix="/api")    # FIXED: Prediction endpoint enabled
-app.include_router(predict_router)
-app.include_router(auth_router, prefix="/auth")
+if not PRODUCTION:
+    app.include_router(predict_router, prefix="/api")
+    app.include_router(predict_router)
+app.include_router(auth_router, prefix="/auth", dependencies=[Depends(auth_source)])
+app.include_router(recovery_router, prefix="/auth", dependencies=[Depends(auth_source)])
 
 
 # ============================================================
@@ -169,12 +167,17 @@ app.include_router(auth_router, prefix="/auth")
 
 @app.post("/classify")
 def classify(payload: Dict, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
-    """
-    Main classification endpoint. Uses consistent preprocessing everywhere.
-    """
+    """Accept an SMS/message or a bank notification body and optional title."""
     text = payload.get("sms_text") or payload.get("message")
+    if not text and "notification_text" in payload:
+        body = payload["notification_text"]
+        title = payload.get("notification_title", "")
+        if not isinstance(title, str) or not isinstance(body, str) or not body.strip():
+            raise HTTPException(422, "Invalid notification")
+        text = f"{title.strip()}\n{body.strip()}"
     if not isinstance(text, str) or not text.strip():
         raise HTTPException(status_code=400, detail="Missing 'sms_text' or 'message' field")
+    throttle("classification", current_user.id, 240)
     text = text.strip()
     event_id = payload.get("event_id")
     if event_id is not None:
@@ -183,8 +186,8 @@ def classify(payload: Dict, db: Session = Depends(get_db), current_user=Depends(
         event_id = event_id.strip()
 
     received_at = sms_time(payload.get("sms_received_at"))
-    kind = transaction_type(text)
-    amount = extract_amount(text)
+    posting = parse_notification(text)
+    kind, amount = posting.kind, posting.amount
     if kind == "ignored" or amount is None:
         return {
             "status": "ignored" if kind == "ignored" else "needs_review",
@@ -197,19 +200,28 @@ def classify(payload: Dict, db: Session = Depends(get_db), current_user=Depends(
         return replay
     receiver = merchant_label(extract_recipient(text))
     # The classifier supplies a category only. It cannot change money or direction.
-    result = {}
+    category, confidence = None, 0.0
     if app.state.classifier is not None:
         try:
             result = app.state.classifier.predict(text)
+            confidence = float(result.get("confidence", result.get("ml_prob")) or 0)
+            category = result.get("category")
+            if not math.isfinite(confidence) or not 0 <= confidence <= 1:
+                raise ValueError("Invalid model score")
+            if not isinstance(category, str) or not category.strip():
+                confidence = 0.0
+            else:
+                validate_label(category)
         except Exception:
             if PRODUCTION:
                 raise HTTPException(503, "Classification unavailable") from None
-            traceback.print_exc()
-    confidence = float(result.get("confidence", result.get("ml_prob")) or 0)
-    if confidence >= 0.6 and kind != "unknown":
+            # Exceptions from external tokenizers can include the entire input.
+            logger.warning("Classification unavailable. Request requires review.")
+            confidence = 0.0
+    if confidence >= AUTO_SAVE_CONFIDENCE and kind != "unknown":
         return record_transaction(
             db, current_user.id, message=text, amount=amount, kind=kind, event_id=event_id,
-            category=result.get("category") or "Others", receiver=receiver,
+            category=category, receiver=receiver,
             confidence=confidence, received_at=received_at,
         )
     return {
@@ -225,10 +237,11 @@ def manual_category(request: ManualCategoryRequest, db: Session = Depends(get_db
     if not message or not category:
         raise HTTPException(400, "Missing required fields")
     validate_label(category)
-    kind = transaction_type(message, category)
+    posting = parse_notification(message, category)
+    kind = posting.kind
     if kind in ("ignored", "unknown"):
         raise HTTPException(422, "No unambiguous completed transaction")
-    parsed = extract_amount(message)
+    parsed = posting.amount
     # A manually entered amount is valid for a free-form entry with no
     # numbers. Never substitute a client-provided balance or ID for an SMS amount.
     if parsed is None and any(c.isdigit() for c in message):
@@ -277,6 +290,47 @@ def add_category(payload: Dict, db: Session = Depends(get_db), current_user=Depe
 # Transactions List
 # ============================================================
 
+class ManualEntry(BaseModel, extra="forbid"):
+    category: StrictStr
+    amount: condecimal(gt=0, max_digits=12, decimal_places=2)
+    direction: Literal["income", "expense", "refund", "transfer", "cash_withdrawal"]
+    occurred_at: StrictStr
+    event_id: StrictStr
+
+
+@app.post("/transactions/manual")
+def enter_transaction(payload: ManualEntry, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    throttle("manual", current_user.id, 120)
+    category = payload.category.strip()
+    validate_label(category)
+    if len(payload.event_id) != 64 or any(c not in "0123456789abcdef" for c in payload.event_id):
+        raise HTTPException(422, "Invalid entry ID")
+    if not payload.occurred_at:
+        raise HTTPException(422, "Choose a date")
+    return record_transaction(
+        db, current_user.id, message="Manual entry", amount=payload.amount, kind=payload.direction,
+        event_id="manual-" + payload.event_id, category=category, receiver=None, confidence=0,
+        received_at=sms_time(payload.occurred_at),
+    )
+
+
+class CategoryEdit(BaseModel, extra="forbid"):
+    category: StrictStr
+
+
+@app.post("/transactions/{transaction_id}/category")
+def change_category(transaction_id: UUID, payload: CategoryEdit, db: Session = Depends(get_db),
+                    current_user=Depends(get_current_user)):
+    label = payload.category.strip()
+    validate_label(label)
+    txn = db.query(Transaction).filter_by(id=transaction_id, user_id=current_user.id).with_for_update().first()
+    if txn is None:
+        raise HTTPException(404, "Transaction not found")
+    apply_category(db, txn, label)
+    db.commit()
+    return {"status": "updated", "category": label}
+
+
 @app.get("/transactions")
 def get_transactions(
     category: Optional[str] = None,
@@ -292,7 +346,8 @@ def get_transactions(
     db: Session = Depends(get_db),
     current_user=Depends(get_current_user),
 ):
-    if offset < 0 or not 1 <= limit <= 200 or (offset and after is not None):
+    throttle("history", current_user.id, 180)
+    if not 0 <= offset <= 10000 or not 1 <= limit <= 200 or (offset and after is not None):
         raise HTTPException(422, "Invalid page")
     if (year is None) != (month is None) or (
             year is not None and not (1 <= year <= 9998 and 1 <= month <= 12)):
@@ -368,10 +423,19 @@ def get_transactions(
 @app.get("/summary")
 def get_summary(db: Session = Depends(get_db), current_user=Depends(get_current_user)):
 
-    summary = summarize(db, current_user.id)
+    throttle("summary", current_user.id, 180)
+    latest = None
+
+    def entries():
+        nonlocal latest
+        for row in owned_transactions(db, current_user.id):
+            if latest is None or (row.txn_time or datetime.min, row.id) > (latest.txn_time or datetime.min, latest.id):
+                latest = row
+            yield row
+
+    summary = totals_for(entries())
     category_summary = summary["category_summary"]
 
-    latest = max(owned_transactions(db, current_user.id), key=lambda t: t.txn_time or datetime.min, default=None)
     latest_txn = None
 
     if latest:
@@ -438,19 +502,11 @@ def retrain_model(background_tasks: BackgroundTasks, db: Session = Depends(get_d
     Retrain the model with feedback data. Runs in background.
     Authorization deferred to Phase 3 (administrative operation).
     """
-    rows = db.query(Feedback).all()
-    if not rows:
+    from api.ledger import training_records
+    records = training_records(db)
+    if not records:
         return {"status": "no_feedback", "message": "No feedback rows found; skipping retrain."}
 
-    # Build dataframe with consistent preprocessing
-    records = []
-    for r in rows:
-        # Use clean_text if available, otherwise preprocess
-        clean = r.clean_text if r.clean_text else clean_text_for_model(r.message)
-        records.append({
-            "Description": r.message,
-            "Category": r.chosen_category
-        })
     import pandas as pd
     feedback_df = pd.DataFrame(records)
 
@@ -465,11 +521,13 @@ def retrain_model(background_tasks: BackgroundTasks, db: Session = Depends(get_d
             print("[RETRAIN] Training complete")
 
             # Reload classifier
-            app.state.classifier = _load_classifier()
+            replacement = _load_classifier()
+            if not model_loaded(replacement):
+                raise RuntimeError("Failed to reload the trained classifier")
+            app.state.classifier = replacement
             print("[RETRAIN] Model reloaded successfully")
-        except Exception as e:
-            print("[RETRAIN] Error:", e)
-            traceback.print_exc()
+        except Exception:
+            logger.error("Feedback training or classifier reload failed")
 
     background_tasks.add_task(_worker, feedback_df)
 

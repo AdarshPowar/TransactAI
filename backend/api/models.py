@@ -7,7 +7,7 @@ from sqlalchemy.sql import func
 from sqlalchemy.orm import relationship
 
 from .db import Base
-from .vault import BINDINGS, FIELDS, open_record, seal_record
+from .vault import BINDINGS, FIELDS, PROFILE_STATE, open_record, seal_record
 
 
 class EncryptedRow:
@@ -32,7 +32,7 @@ class EncryptedRow:
 
     def _seal(self, values):
         table = self.__tablename__
-        if not values.keys() <= set(FIELDS[table]):
+        if not values.keys() <= set(FIELDS[table]) | (PROFILE_STATE if table == "users" else set()):
             raise ValueError("Unsupported private field")
         if table == "transactions" and values.get("transaction_type") not in {
             None, "income", "expense", "refund", "transfer", "cash_withdrawal"
@@ -102,6 +102,19 @@ class User(EncryptedRow, Base):
     gender = private("gender")
     email = private("email")
     phone = private("phone")
+
+    @property
+    def security(self):
+        return dict(self._data().get("security", {}))
+
+    def reset_password(self, password_hash):
+        # The password hash is authenticated as part of the profile binding.
+        values = self._data()
+        state = self.security
+        state.pop("challenge", None)
+        state["version"] = state.get("version", 0) + 1
+        self.password_hash = password_hash
+        self._seal({**values, "security": state})
 
     transactions = relationship("Transaction", order_by=Transaction.created_at, back_populates="user")
     refresh_tokens = relationship("RefreshToken", order_by="RefreshToken.created_at", back_populates="user")

@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from training.train_model import TrainingConfig, prepare_dataset
+from backend.training.train_model import TrainingConfig, prepare_dataset
 
 
 def test_prepare_dataset_loads_existing_backend_data():

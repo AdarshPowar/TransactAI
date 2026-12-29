@@ -168,6 +168,10 @@ def _uuid_claim(payload: dict, name: str) -> UUID:
 
 def decode_user_id(token: str) -> UUID:
     """Return the verified access token's user ID."""
+    return access_identity(token)[0]
+
+
+def access_identity(token: str) -> tuple[UUID, int]:
     payload = decode_jwt(token)
     if "token_use" not in payload:
         # Previously issued access tokens had only sub, iat and exp. Their
@@ -183,7 +187,7 @@ def decode_user_id(token: str) -> UUID:
             raise pyjwt.InvalidTokenError("Expected an access token")
     elif payload["token_use"] != "access":
         raise pyjwt.InvalidTokenError("Expected an access token")
-    return _uuid_claim(payload, "sub")
+    return _uuid_claim(payload, "sub"), payload.get("version", 0)
 
 
 def decode_refresh_identity(token: str) -> tuple[UUID, UUID | None]:

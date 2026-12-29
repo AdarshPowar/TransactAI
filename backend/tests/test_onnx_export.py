@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
 import torch
 
-from training.train_model import verify_onnx_model, export_to_onnx
+from backend.training.train_model import verify_onnx_model, export_to_onnx
 
 
 class ONNXExportTests(unittest.TestCase):
@@ -25,7 +25,7 @@ class ONNXExportTests(unittest.TestCase):
             mock_check.assert_called_once()
             mock_session.assert_called_once_with(str(model_path), providers=["CPUExecutionProvider"])
 
-    @patch("training.train_model.verify_onnx_model")
+    @patch("backend.training.train_model.verify_onnx_model")
     @patch("torch.onnx.export")
     def test_export_to_onnx_generates_all_files(self, mock_torch_export, mock_verify):
         with TemporaryDirectory() as tmp_dir:

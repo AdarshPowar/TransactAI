@@ -8,8 +8,11 @@ transformer is invoked. The engine is deterministic and easily auditable.
 from __future__ import annotations
 
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Dict, List, Optional, Tuple
+
+from .labels import model_label
+from .ledger import transaction_type
 
 try:
     from backend.core.fuzzy_utils import fuzzy_contains
@@ -111,7 +114,10 @@ RULE_CONFIG: Dict[str, Dict] = {
     },
     "Refund": {
         "keywords": ["reversal", "refund", "chargeback", "reversed", "refunded"],
-        "patterns": [r"\btransaction reversed\b", r"\btxn reversal\b"],
+        "patterns": [r"\btransaction reversed\b", r"\btxn reversal\b",
+                     r"\b(?:refund|reversal|chargeback)\b.{0,96}\b(?:credited|received)\b",
+                     r"\b(?:credited|received)\b.{0,96}\b(?:refund|reversal|chargeback)\b",
+                     r"\brefunded\b"],
         "fuzzy": ["refund issued", "amount reversed"],
         "fuzzy_weight": 1.0,
         "confidence_norm": 2.5,
@@ -134,7 +140,7 @@ def _score_category(text: str, config: Dict) -> Tuple[float, List[str]]:
     score = 0.0
     matches: List[str] = []
     for kw in config.get("keywords", []):
-        if kw in text:
+        if re.search(r"(?<!\w)" + re.escape(kw) + r"(?!\w)", text):
             score += 1.0
             matches.append(kw)
     for pattern in config.get("patterns", []):
@@ -154,6 +160,34 @@ class RuleEngine:
 
     def __init__(self, config: Optional[Dict[str, Dict]] = None):
         self.config = config or RULE_CONFIG
+
+    def for_model(self, raw_text, clean_text, labels, min_confidence=0.5):
+        """Constrain the rules to supported labels and the posting direction."""
+        kind = transaction_type(raw_text)
+        if kind == "ignored":
+            return None
+        if kind == "refund" and "refund" in labels and "Refund" in self.config:
+            # Score only the reversal. A named merchant describes the original purchase.
+            config = self.config["Refund"]
+            score, terms = _score_category(raw_text.lower(), config)
+            confidence = min(score / config.get("confidence_norm", 3.0), 1.0)
+            if confidence >= min_confidence:
+                return RuleMatch("refund", confidence, terms, score)
+            return None
+        # Semantic hints added for the transformer must not count as a
+        # second piece of evidence for an automatic rule decision.
+        match = self.evaluate(raw_text, None if raw_text else clean_text, min_confidence)
+        if match is None:
+            return None
+        label = model_label(match.category, labels)
+        if label is None:
+            return None
+        if label == "bill_payment" and re.search(r"\brecharge\b", raw_text, re.I):
+            return None
+        expected = {"refund": "refund", "atm_cash": "cash_withdrawal"}.get(label, "expense")
+        if kind != "unknown" and kind != expected:
+            return None
+        return replace(match, category=label)
 
     def evaluate(
         self,

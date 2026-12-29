@@ -1,6 +1,6 @@
 TransactAI Privacy Policy
 
-Updated 24 December 2026
+Updated 29 December 2026
 
 What TransactAI does
 
@@ -8,7 +8,9 @@ TransactAI helps you track income, expenses and refunds, assign categories and r
 
 Account and device data
 
-When you register, the service stores your name, email address, phone number and a password hash. It uses these details to operate your account, authenticate you and separate your ledger from other users. The service keeps hashed refresh tokens for session management. The app stores sign-in tokens on your device, along with preferences such as your optional app PIN, biometric unlock setting, SMS consent and local processing identifiers. Android performs biometric checks.
+When you register, the service stores your name, email address, phone number and a password hash. It uses these details to operate your account, authenticate you and separate your ledger from other users. The service keeps hashed refresh tokens for session management. The app uses secure device storage for sign-in tokens and an optional PIN verifier. It also stores preferences for biometric unlock and SMS consent, and local identifiers for import progress. Android performs biometric checks.
+
+You can verify your email in Profile to enable password recovery. When you request a code, our email provider processes your address and the message. The backend keeps verification status and a protected code verifier with an expiry and retry limit. Codes expire after ten minutes. Changing your password through recovery invalidates your existing sessions. These account codes are separate from any codes sent by your bank.
 
 Optional SMS access
 

@@ -23,6 +23,9 @@ FIELDS = {
     "transaction_feedback": ("original_text", "predicted_category", "corrected_category", "confidence"),
     "budgets": ("category", "amount"),
 }
+# Optional encrypted metadata. Legacy profile payloads remain readable. Keep
+# FIELDS unchanged because it also describes the pre-encryption SQL columns.
+PROFILE_STATE = {"security"}
 BINDINGS = {
     "users": ("id", "password_hash", "email_key", "phone_key"),
     "transactions": ("id", "user_id", "dedup_key"),
@@ -86,6 +89,8 @@ def seal_record(table, row, values, ring=None):
     payload = {key: values.get(key) for key in FIELDS[table]}
     tags = {}
     if table == "users":
+        if "security" in values:
+            payload["security"] = values["security"]
         email = payload["email"]
         tags["email_key"] = None if email is None else lookup("email", email, ring=ring)
         tags["phone_key"] = lookup("phone", payload["phone"].removeprefix("+"), ring=ring)
@@ -102,7 +107,9 @@ def seal_record(table, row, values, ring=None):
 
 def open_record(table, row, ring=None):
     data = _decrypt(ring or configured_ring(), context(table, row), row["sealed"])
-    if not isinstance(data, dict) or set(data) != set(FIELDS[table]):
+    allowed = set(FIELDS[table])
+    if not isinstance(data, dict) or (set(data) != allowed and not (
+            table == "users" and set(data) == allowed | PROFILE_STATE and isinstance(data["security"], dict))):
         raise StorageError()
     if data.get("amount") is not None:
         data["amount"] = Decimal(str(data["amount"]))

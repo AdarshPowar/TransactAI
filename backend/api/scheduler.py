@@ -4,18 +4,13 @@ import threading
 import time
 from datetime import datetime, timedelta
 import pandas as pd
-from sqlalchemy.orm import Session
 
 try:
     from backend.training.train_model import train_with_feedback
 except ModuleNotFoundError:  # pragma: no cover - legacy import fallback
     from training.train_model import train_with_feedback
-try:
-    from backend.core.model import TransactionClassifier
-except ModuleNotFoundError:  # pragma: no cover - legacy import fallback
-    from core.model import TransactionClassifier
-from api.db import get_db
-from api.models import Feedback
+from api.db import SessionLocal
+from api.ledger import training_records
 
 
 def run_nightly_retrain(app, hour=3, minute=0):
@@ -42,15 +37,14 @@ def run_nightly_retrain(app, hour=3, minute=0):
                 print("[SCHEDULER] Nightly retrain started...")
 
                 # DB session
-                db: Session = next(get_db())
-                rows = db.query(Feedback).all()
+                with SessionLocal() as db:
+                    records = training_records(db)
 
-                if not rows:
+                if not records:
                     print("[SCHEDULER] No feedback rows found. Training skipped.")
                     continue
 
                 # Prepare feedback DF
-                records = [{"Description": r.message, "Category": r.chosen_category} for r in rows]
                 feedback_df = pd.DataFrame.from_records(records)
 
                 # Train
@@ -58,14 +52,17 @@ def run_nightly_retrain(app, hour=3, minute=0):
                 print(f"[SCHEDULER] Training complete: {result}")
 
                 # Reload classifier in API
-                new_classifier = TransactionClassifier()
-                new_classifier.load("models", "classifier")
+                from api.main import _load_classifier
+                from api.health import model_loaded
+                new_classifier = _load_classifier()
+                if not model_loaded(new_classifier):
+                    raise RuntimeError("Failed to reload the trained classifier")
                 app.state.classifier = new_classifier
 
                 print("[SCHEDULER] New model reloaded successfully.")
 
-            except Exception as e:
-                print("[SCHEDULER] ERROR during nightly retrain:", e)
+            except Exception:
+                print("[SCHEDULER] Nightly training or classifier reload failed")
 
     # Background thread (daemon)
     thread = threading.Thread(target=scheduler_thread, daemon=True)

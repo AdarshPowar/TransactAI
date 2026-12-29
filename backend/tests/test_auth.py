@@ -2,13 +2,12 @@
 # Tests for the Phase 1 authentication and authorization implementation.
 
 import pytest
-from fastapi.testclient import TestClient
 
 @pytest.fixture
-def client():
-    from api.main import app
-    return TestClient(app)
+def client(isolated_api):
+    return isolated_api[0]
 
+@pytest.mark.usefixtures("isolated_api")
 class TestJWTTokenCreation:
     def test_create_access_token_returns_string(self):
         from api.auth import create_access_token
@@ -22,6 +21,7 @@ class TestJWTTokenCreation:
         assert isinstance(token, str)
         assert token.count('.') == 2
 
+@pytest.mark.usefixtures("isolated_api")
 class TestPasswordHashing:
     def test_hash_password_returns_string(self):
         from api.auth import hash_password
@@ -44,36 +44,36 @@ class TestPasswordHashing:
 class TestSignupEndpoint:
     def test_signup_success(self, client):
         response = client.post(
-            '/auth/signup',
+            client.app.url_path_for("signup"),
             json={'name': 'Test User', 'email': 'test@example.com', 'phone': '+12025550120', 'password': 'SecurePass123!'},
         )
         assert response.status_code == 201
 
     def test_signup_duplicate_email_400(self, client):
-        client.post('/auth/signup', json={'name': 'User One', 'email': 'dup@example.com', 'phone': '+12025550121', 'password': 'SecurePass123!'})
-        response = client.post('/auth/signup', json={'name': 'User Two', 'email': 'dup@example.com', 'phone': '+12025550122', 'password': 'SecurePass456!'})
+        client.post(client.app.url_path_for("signup"), json={'name': 'User One', 'email': 'dup@example.com', 'phone': '+12025550121', 'password': 'SecurePass123!'})
+        response = client.post(client.app.url_path_for("signup"), json={'name': 'User Two', 'email': 'dup@example.com', 'phone': '+12025550122', 'password': 'SecurePass456!'})
         assert response.status_code == 400
 
 class TestLoginEndpoint:
     def test_login_success(self, client):
-        client.post('/auth/signup', json={'name': 'Login User', 'email': 'login@example.com', 'phone': '+12025550123', 'password': 'SecurePass123!'})
-        response = client.post('/auth/login', json={'email': 'login@example.com', 'password': 'SecurePass123!'})
+        client.post(client.app.url_path_for("signup"), json={'name': 'Login User', 'email': 'login@example.com', 'phone': '+12025550123', 'password': 'SecurePass123!'})
+        response = client.post(client.app.url_path_for("login"), json={'email': 'login@example.com', 'password': 'SecurePass123!'})
         assert response.status_code == 200
 
     def test_login_wrong_password_401(self, client):
-        client.post('/auth/signup', json={'name': 'Wrong Pass User', 'email': 'wrongpass@example.com', 'phone': '+12025550124', 'password': 'SecurePass123!'})
-        response = client.post('/auth/login', json={'email': 'wrongpass@example.com', 'password': 'WrongPassword!'})
+        client.post(client.app.url_path_for("signup"), json={'name': 'Wrong Pass User', 'email': 'wrongpass@example.com', 'phone': '+12025550124', 'password': 'SecurePass123!'})
+        response = client.post(client.app.url_path_for("login"), json={'email': 'wrongpass@example.com', 'password': 'WrongPassword!'})
         assert response.status_code == 401
 
 class TestTokenValidation:
     def test_access_protected_endpoint_without_token_401(self, client):
-        response = client.get('/auth/me')
+        response = client.get(client.app.url_path_for("me"))
         assert response.status_code == 401
 
     def test_access_protected_endpoint_with_valid_token_200(self, client):
-        signup_resp = client.post('/auth/signup', json={'name': 'Me User', 'email': 'meuser@example.com', 'phone': '+12025550125', 'password': 'SecurePass123!'})
+        signup_resp = client.post(client.app.url_path_for("signup"), json={'name': 'Me User', 'email': 'meuser@example.com', 'phone': '+12025550125', 'password': 'SecurePass123!'})
         token = signup_resp.json()['access_token']
-        response = client.get('/auth/me', headers={'Authorization': 'Bearer ' + token})
+        response = client.get(client.app.url_path_for("me"), headers={'Authorization': 'Bearer ' + token})
         assert response.status_code == 200
 
 class TestRefreshTokenRotation:
@@ -187,16 +187,16 @@ class TestRefreshTokenRotation:
 
 class TestLogoutEndpoint:
     def test_logout_success(self, client):
-        signup_resp = client.post('/auth/signup', json={'name': 'Logout Success', 'email': 'logout-success@example.com', 'phone': '+12025550127', 'password': 'SecurePass123!'})
+        signup_resp = client.post(client.app.url_path_for("signup"), json={'name': 'Logout Success', 'email': 'logout-success@example.com', 'phone': '+12025550127', 'password': 'SecurePass123!'})
         tokens = signup_resp.json()
-        response = client.post('/auth/logout', headers={'Authorization': 'Bearer ' + tokens['access_token']}, json={'refresh_token': tokens['refresh_token']})
+        response = client.post(client.app.url_path_for("logout"), headers={'Authorization': 'Bearer ' + tokens['access_token']}, json={'refresh_token': tokens['refresh_token']})
         assert response.status_code == 200
 
 class TestMissingAuthHeader:
     def test_missing_auth_header_401(self, client):
-        response = client.get('/auth/me')
+        response = client.get(client.app.url_path_for("me"))
         assert response.status_code == 401
 
     def test_empty_bearer_token_401(self, client):
-        response = client.get('/auth/me', headers={'Authorization': 'Bearer '})
+        response = client.get(client.app.url_path_for("me"), headers={'Authorization': 'Bearer '})
         assert response.status_code == 401
